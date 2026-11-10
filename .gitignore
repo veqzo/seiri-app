@@ -1,0 +1,19 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Build output
+/target/
+node_modules/
+dist/
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
+
+# Local Claude settings
+.claude/settings.local.json

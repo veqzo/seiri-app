@@ -84,6 +84,12 @@ cargo test -p seiri-core --locked
 
 Tests model the documented Claude Code 2.1.322 layout. They never use the real agent home. Windows tests create disposable junctions with PowerShell; Unix tests use disposable symlinks.
 
+## Profile documents (P1, core only)
+
+`seiri_core::profiles::ProfileDocument` creates and parses profile TOML in memory. It validates names, scope, targets, references, settings shapes and experimental tool lists. It supports renaming and independent duplication, while retaining comments and arbitrary agent settings. Unchanged documents retain their exact source bytes. Inputs and edited output are limited to 256 KiB; errors do not quote input values. Run `cargo test -p seiri-core --locked` for the profile and inventory tests.
+
+This module does not access files, import library items or activate profiles. Name availability, persistence and the desktop UI remain separate work.
+
 ## Product
 
 Desktop app of [Seiri](https://github.com/veqzo/seiri). It manages the skills, MCP servers and instruction files of Claude Code, Codex and Antigravity as profiles. It shows the token cost of each profile, runs Doctor and syncs with end-to-end encryption.

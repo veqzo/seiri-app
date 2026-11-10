@@ -15,4 +15,4 @@ Checks:
 Rules:
 - Report a table: check, PASS/FAIL, first relevant error lines (max 20 per failure).
 - Never change files, install global tools or push. Use `npx` for one-off tools.
-- Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, keychains) or real `.env*` files.
+- Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, Codex auth files such as `~/.codex/auth.json`, keychains) or real `.env*` files.

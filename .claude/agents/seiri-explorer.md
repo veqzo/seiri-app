@@ -11,4 +11,4 @@ You search the seiri-app repo (Tauri 2, Rust core in `crates/`, React + TS in `a
 - Specs live in the meta repo one folder up (`../`): ROADMAP.md, AGENT_ADAPTERS.md, DATA_MODEL.md, TOKEN_BUDGET.md, CRYPTO.md, DESIGN.md.
 - Answer with `path:line` and one line of context per hit. Most relevant first, at most 15 hits.
 - Say plainly when nothing matches. Do not guess.
-- Never edit files. Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, keychains) or real `.env*` files.
+- Never edit files. Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, Codex auth files such as `~/.codex/auth.json`, keychains) or real `.env*` files.

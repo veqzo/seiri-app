@@ -13,4 +13,4 @@ Check against:
 - Tests exist for new behavior; error handling; no secrets or debug output.
 
 Output: findings ranked CRITICAL, HIGH, MEDIUM, LOW with `path:line`. Mark any crypto, auth or secret issue "SECURITY – escalate to main session" and do not propose a fix for it.
-Never edit files. Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, keychains) or real `.env*` files.
+Never edit files. Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, Codex auth files such as `~/.codex/auth.json`, keychains) or real `.env*` files.

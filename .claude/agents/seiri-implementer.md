@@ -13,4 +13,4 @@ You implement one planned change in the seiri-app repo (Tauri 2, Rust core in `c
 - Write or update tests with the change (see ../TESTING.md). Run them before you report.
 - Keep unknown fields in agent files; no model calls; no telemetry.
 - Report: changed files, what you ran, what is open. Never commit or push.
-- Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, keychains) or real `.env*` files.
+- Never open credential files (`~/.claude/.credentials.json`, `~/.claude.json` content, Codex auth files such as `~/.codex/auth.json`, keychains) or real `.env*` files.

@@ -1,1 +1,3 @@
-//! Domain core for Seiri. Foundation only; no agent access or model calls.
+//! Domain core for Seiri. No model calls or automatic access to agent homes.
+
+pub mod adapters;

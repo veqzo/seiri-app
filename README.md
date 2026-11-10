@@ -3,7 +3,7 @@
 **TL;DR**
 - Pre-alpha: the P0 desktop shell has an empty profile screen and an appearance control.
 - Build the app from this repository alone. The documentation repository is not a build dependency.
-- Profile import, agent access, token estimates and sync are not implemented yet.
+- The core has an explicit, metadata-only Claude Code inventory. Profile import, token estimates and sync are not implemented yet.
 
 ## Run the foundation
 
@@ -69,6 +69,20 @@ npm run bench:startup
 This uses a separate measurement artifact and opens ten new app processes with fresh WebView2 profiles. The normal release artifact remains separate. Protocol, output and measurement limits are in [bench/README.md](bench/README.md#startup-measurement).
 
 The local Windows measurement passed. The [full recorded result](bench/results/startup-windows.json) preserves all samples and artifact hashes; it does not establish macOS/Linux results or a remote CI result.
+
+## Claude Code inventory (P1, core only)
+
+`seiri_core::adapters::claude_code::ClaudeCodeInventory` accepts an explicit trusted absolute configuration root. `scan()` returns candidate kinds, relative paths and typed diagnostics. It checks only global `CLAUDE.md`, `skills/<name>/SKILL.md`, `agents/*.md` and `commands/*.md`. It reads directory names and filesystem metadata; it does not open file contents. Detected symlinks and Windows reparse points are reported and skipped. A collection above 2,048 entries is omitted with a diagnostic.
+
+The inventory does not look up a home directory or launch Claude Code. It is not connected to the desktop UI. These path-based checks provide a metadata snapshot; they are not a race-safe policy for future file reads or writes. YAML parsing, import, MCP, keyring access and activation remain unimplemented.
+
+Run the synthetic fixture tests without an installed agent:
+
+```sh
+cargo test -p seiri-core --locked
+```
+
+Tests model the documented Claude Code 2.1.322 layout. They never use the real agent home. Windows tests create disposable junctions with PowerShell; Unix tests use disposable symlinks.
 
 ## Product
 

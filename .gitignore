@@ -17,3 +17,11 @@ dist/
 
 # Local Claude settings
 .claude/settings.local.json
+
+# Test and visual review output
+/test-results/
+/playwright-report/
+/.impeccable/
+/.tools/
+/.audit-current.json
+/.cargo-metadata.json

@@ -1,0 +1,4 @@
+{
+  "npm": ["^openai$", "^@anthropic-ai/sdk$", "^@google/(genai|generative-ai)$", "^ai$", "^@ai-sdk/", "^(@langchain/|langchain$)", "^@mistralai/", "^@openrouter/", "^cohere-ai$", "^replicate$", "^ollama$", "^@huggingface/inference$"],
+  "cargo": ["^async-openai$", "^openai(-api|-api-rs)?$", "^anthropic(-sdk|-async)?$", "^rig-core$", "^genai$", "^ollama-rs$", "^mistralrs$", "^llm(-chain)?$", "^rust-genai$"]
+}

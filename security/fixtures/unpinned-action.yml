@@ -1,0 +1,4 @@
+jobs:
+  fixture:
+    steps:
+      - uses: actions/checkout@main

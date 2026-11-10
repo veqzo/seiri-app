@@ -1,0 +1,18 @@
+[
+  {
+    "id": "RUSTSEC-2024-0370",
+    "kind": "unmaintained",
+    "package": "proc-macro-error",
+    "version": "1.0.4",
+    "expires": "2026-12-10",
+    "reason": "Transitive GTK macro dependency. No patch exists; track removal in the Tauri/GTK dependency chain. This record does not suppress scanner output."
+  },
+  {
+    "id": "RUSTSEC-2024-0429",
+    "kind": "unsound",
+    "package": "glib",
+    "version": "0.18.5",
+    "expires": "2026-12-10",
+    "reason": "Linux GTK binding reached through Tauri. VariantStrIter can cause undefined behavior/null dereferences; fixed in glib >=0.20, outside GTK3's compatible dependency range. Seiri calls no GLib API directly. Transitive reachability is not proven absent. Reassess upstream fix or reachability before Linux release; retain the advisory in scan output."
+  }
+]

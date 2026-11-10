@@ -1,0 +1,213 @@
+{
+  "$description": "Seiri design tokens, extracted from DESIGN.md sections 2 and 3. DESIGN.md is the source of truth; see design/README.md.",
+  "color": {
+    "$type": "color",
+    "dark": {
+      "bg": { "$value": "#101113", "$description": "App background, input fill. shadcn --background" },
+      "side": { "$value": "#0C0D0F", "$description": "Title bar, sidebar, status bars. shadcn --sidebar" },
+      "panel": { "$value": "#16181B", "$description": "Cards, panels, dialogs, menus. shadcn --card, --popover" },
+      "panel2": { "$value": "#1F2125", "$description": "Selected row, active segment, meter track. shadcn --secondary, --muted, --accent" },
+      "border": { "$value": "#25272C", "$description": "Decorative separators. shadcn --border" },
+      "ctl": { "$value": "#767B86", "$description": "Input borders, control off-state. shadcn --input" },
+      "fg": { "$value": "#E6E7EA", "$description": "Primary text. shadcn --foreground" },
+      "muted": { "$value": "#9298A3", "$description": "Secondary text. shadcn --muted-foreground" },
+      "accent": { "$value": "#8B7CF6", "$description": "Brand, primary button, focus ring, Skills series. shadcn --primary, --ring" },
+      "onAccent": { "$value": "#0E0F11", "$description": "Text on accent. shadcn --primary-foreground" },
+      "accentSoft": { "$value": "rgba(139,124,246,0.18)", "$description": "Selected/changed row tint. --primary-soft" },
+      "link": { "$value": "#A89BFF", "$description": "Links, running status. --link" },
+      "ok": { "$value": "#3FB950", "$description": "Success. --success" },
+      "okSoft": { "$value": "rgba(63,185,80,0.16)", "$description": "--success-soft" },
+      "warn": { "$value": "#D29922", "$description": "Warnings. --warning" },
+      "warnSoft": { "$value": "rgba(210,153,34,0.16)", "$description": "--warning-soft" },
+      "err": { "$value": "#FF7B72", "$description": "Errors, destructive emphasis. --destructive" },
+      "errSoft": { "$value": "rgba(248,81,73,0.16)", "$description": "--destructive-soft" },
+      "seg2": { "$value": "#B4B9C4", "$description": "Token meter MCP tools series. --token-mcp" },
+      "seg3": { "$value": "#6B7280", "$description": "Token meter instructions series. --token-docs" },
+      "knob": { "$value": "#FFFFFF", "$description": "Switch thumb. --switch-thumb" },
+      "scrim": { "$value": "rgba(5,6,8,0.62)", "$description": "Backdrop behind dialogs. --scrim" }
+    },
+    "light": {
+      "bg": { "$value": "#FFFFFF" },
+      "side": { "$value": "#F7F7F8" },
+      "panel": { "$value": "#FBFBFC" },
+      "panel2": { "$value": "#EEEEF1" },
+      "border": { "$value": "#E4E4E8" },
+      "ctl": { "$value": "#7A7F8A" },
+      "fg": { "$value": "#17181B" },
+      "muted": { "$value": "#5F636B" },
+      "accent": { "$value": "#6553E0" },
+      "onAccent": { "$value": "#FFFFFF" },
+      "accentSoft": { "$value": "rgba(101,83,224,0.10)" },
+      "link": { "$value": "#5240CC" },
+      "ok": { "$value": "#166B2F" },
+      "okSoft": { "$value": "rgba(22,107,47,0.10)" },
+      "warn": { "$value": "#8A5A00" },
+      "warnSoft": { "$value": "rgba(154,103,0,0.12)" },
+      "err": { "$value": "#C4202E" },
+      "errSoft": { "$value": "rgba(207,34,46,0.09)" },
+      "seg2": { "$value": "#4B5160" },
+      "seg3": { "$value": "#7A7F8A" },
+      "knob": { "$value": "#FFFFFF" },
+      "scrim": { "$value": "rgba(20,22,28,0.42)" }
+    },
+    "tokenMeter": {
+      "$description": "Aliases from DESIGN.md section 2.1 notes.",
+      "dark": {
+        "skills": { "$value": "{color.dark.accent}" },
+        "mcp": { "$value": "{color.dark.seg2}" },
+        "docs": { "$value": "{color.dark.seg3}" },
+        "rest": { "$value": "{color.dark.panel2}" }
+      },
+      "light": {
+        "skills": { "$value": "{color.light.accent}" },
+        "mcp": { "$value": "{color.light.seg2}" },
+        "docs": { "$value": "{color.light.seg3}" },
+        "rest": { "$value": "{color.light.panel2}" }
+      }
+    }
+  },
+  "terminal": {
+    "$type": "color",
+    "dark": {
+      "background": { "$value": "#0B0C0E" },
+      "foreground": { "$value": "#D8DAE0" },
+      "cursor": { "$value": "#8B7CF6" },
+      "cursorAccent": { "$value": "#0B0C0E" },
+      "selectionBackground": { "$value": "#8B7CF64D" },
+      "diffAdded": { "$value": "rgba(63,185,80,0.13)" },
+      "diffRemoved": { "$value": "rgba(248,81,73,0.13)" },
+      "black": { "$value": "#7E8494" },
+      "red": { "$value": "#F2777F" },
+      "green": { "$value": "#6FD08A" },
+      "yellow": { "$value": "#E3BE6A" },
+      "blue": { "$value": "#7EA6F7" },
+      "magenta": { "$value": "#C09BF2" },
+      "cyan": { "$value": "#62D2D6" },
+      "white": { "$value": "#C3C7D0" },
+      "brightBlack": { "$value": "#9AA0B0" },
+      "brightRed": { "$value": "#FF9AA0" },
+      "brightGreen": { "$value": "#8EE5A4" },
+      "brightYellow": { "$value": "#F5D58B" },
+      "brightBlue": { "$value": "#9DBDFF" },
+      "brightMagenta": { "$value": "#D6B8FA" },
+      "brightCyan": { "$value": "#86E6EA" },
+      "brightWhite": { "$value": "#F4F5F8" }
+    },
+    "light": {
+      "background": { "$value": "#F6F6F8" },
+      "foreground": { "$value": "#1B1C20" },
+      "cursor": { "$value": "#6553E0" },
+      "cursorAccent": { "$value": "#F6F6F8" },
+      "selectionBackground": { "$value": "#6553E033" },
+      "diffAdded": { "$value": "rgba(22,107,47,0.12)" },
+      "diffRemoved": { "$value": "rgba(196,32,46,0.10)" },
+      "black": { "$value": "#2A2D35" },
+      "red": { "$value": "#BA1F2E" },
+      "green": { "$value": "#1B6E34" },
+      "yellow": { "$value": "#855900" },
+      "blue": { "$value": "#2A57C8" },
+      "magenta": { "$value": "#8333B5" },
+      "cyan": { "$value": "#0B6E78" },
+      "white": { "$value": "#5F6472" },
+      "brightBlack": { "$value": "#555B69" },
+      "brightRed": { "$value": "#A8132A" },
+      "brightGreen": { "$value": "#14612B" },
+      "brightYellow": { "$value": "#734C00" },
+      "brightBlue": { "$value": "#1E47AC" },
+      "brightMagenta": { "$value": "#6D2A98" },
+      "brightCyan": { "$value": "#075E67" },
+      "brightWhite": { "$value": "#3B3F4A" }
+    }
+  },
+  "font": {
+    "family": {
+      "$type": "fontFamily",
+      "ui": { "$value": ["Inter", "system-ui", "sans-serif"] },
+      "mono": { "$value": ["JetBrains Mono", "monospace"] }
+    },
+    "weight": {
+      "$type": "fontWeight",
+      "regular": { "$value": 400 },
+      "medium": { "$value": 500 },
+      "semibold": { "$value": 600 }
+    },
+    "size": {
+      "$type": "dimension",
+      "root": { "$value": "13px" },
+      "welcome": { "$value": "26px" },
+      "h1": { "$value": "20px" },
+      "dialogTitle": { "$value": "16px" },
+      "body": { "$value": "13px" },
+      "bodySmall": { "$value": "12.5px" },
+      "secondary": { "$value": "12px" },
+      "caption": { "$value": "11.5px" },
+      "micro": { "$value": "11px" },
+      "heroNumber": { "$value": "28px" },
+      "statNumber": { "$value": "20px" },
+      "compareNumber": { "$value": "18px" },
+      "areaNumber": { "$value": "16px" },
+      "recoveryKey": { "$value": "20px" },
+      "terminal": { "$value": "12px" }
+    },
+    "lineHeight": {
+      "$type": "number",
+      "root": { "$value": 1.4 },
+      "welcome": { "$value": 1.2 },
+      "filePreview": { "$value": 1.65 }
+    },
+    "letterSpacing": {
+      "$type": "dimension",
+      "logo": { "$value": "-0.01em" },
+      "welcome": { "$value": "-0.02em" },
+      "h1": { "$value": "-0.015em" },
+      "dialogTitle": { "$value": "-0.01em" },
+      "heroNumber": { "$value": "-0.03em" },
+      "recoveryKey": { "$value": "0.06em" }
+    }
+  },
+  "space": {
+    "$type": "dimension",
+    "$description": "DESIGN.md defines no named scale; these are the dominant values.",
+    "8": { "$value": "8px" },
+    "10": { "$value": "10px" },
+    "12": { "$value": "12px" },
+    "14": { "$value": "14px" },
+    "16": { "$value": "16px" },
+    "20": { "$value": "20px" },
+    "32": { "$value": "32px" }
+  },
+  "radius": {
+    "$type": "dimension",
+    "bar": { "$value": "3px", "$description": "Meter bars, small swatches (2-3px)" },
+    "xs": { "$value": "4px", "$description": "Checkbox, kbd, meter, chips" },
+    "sm": { "$value": "5px", "$description": "Segment buttons, small filter buttons" },
+    "md": { "$value": "6px", "$description": "Buttons, inputs, tiles, menu items" },
+    "segment": { "$value": "7px", "$description": "Segmented-control container, palette rows, session tabs" },
+    "card": { "$value": "8px", "$description": "Skill cards, alerts, code boxes" },
+    "panel": { "$value": "10px", "$description": "Panels, large alerts, toast" },
+    "dialog": { "$value": "12px", "$description": "Dialogs, palette, tray menu" }
+  },
+  "shadow": {
+    "$type": "shadow",
+    "overlay": {
+      "$description": "Dialogs, palette, tray menu, toast only",
+      "dark": { "$value": { "offsetX": "0px", "offsetY": "12px", "blur": "40px", "spread": "0px", "color": "rgba(0,0,0,0.5)" } },
+      "light": { "$value": { "offsetX": "0px", "offsetY": "12px", "blur": "40px", "spread": "0px", "color": "rgba(20,22,28,0.20)" } }
+    }
+  },
+  "motion": {
+    "duration": {
+      "$type": "duration",
+      "switch": { "$value": "160ms" },
+      "cardDim": { "$value": "160ms" },
+      "meter": { "$value": "200ms" },
+      "spinner": { "$value": "1100ms" },
+      "toast": { "$value": "10000ms", "$description": "Visible time, not an animation" }
+    },
+    "easing": {
+      "$type": "cubicBezier",
+      "ease": { "$value": [0.25, 0.1, 0.25, 1], "$description": "CSS ease" },
+      "linear": { "$value": [0, 0, 1, 1] }
+    }
+  }
+}

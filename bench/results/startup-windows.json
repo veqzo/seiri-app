@@ -1,0 +1,62 @@
+{
+  "protocol": "seiri-startup-v1",
+  "measured_at": "2026-11-10T19:52:34.788Z",
+  "platform": "win32",
+  "arch": "x64",
+  "os_release": "10.0.26300",
+  "app_version": "0.1.0",
+  "artifact": "target/startup-bench/release/seiri-desktop.exe",
+  "artifact_sha256": "b55709d157873444964a6f7b6beed52ac990daecba8204819417f4ad5fc2def2",
+  "cargo_lock_sha256": "e11db89055c00c45482422c3bb05fd901d8457c0c866cb97c8080e568de7f5d3",
+  "npm_lock_sha256": "bb2ef6a6a600f14e3e61c4f06589d1182960b64afcbe96f2f51c7e311e99e7e8",
+  "method": "Parent launch request to received readiness marker; conservative process-start upper bound including WebView2 initialization, local fonts and two render frames.",
+  "profile": "Fresh WebView2 profile per process. OS file cache not purged.",
+  "samples": [
+    {
+      "launch_to_ready_ms": 592.9745,
+      "main_to_ready_ms": 403.997
+    },
+    {
+      "launch_to_ready_ms": 405.4843000000001,
+      "main_to_ready_ms": 385.193
+    },
+    {
+      "launch_to_ready_ms": 427.1058999999998,
+      "main_to_ready_ms": 402.113
+    },
+    {
+      "launch_to_ready_ms": 511.1062999999999,
+      "main_to_ready_ms": 482.309
+    },
+    {
+      "launch_to_ready_ms": 413.7698999999998,
+      "main_to_ready_ms": 393.158
+    },
+    {
+      "launch_to_ready_ms": 434.4522999999999,
+      "main_to_ready_ms": 411.636
+    },
+    {
+      "launch_to_ready_ms": 454.5673999999999,
+      "main_to_ready_ms": 432.115
+    },
+    {
+      "launch_to_ready_ms": 439.7498999999998,
+      "main_to_ready_ms": 418.195
+    },
+    {
+      "launch_to_ready_ms": 426.5186999999996,
+      "main_to_ready_ms": 404.727
+    },
+    {
+      "launch_to_ready_ms": 461.79729999999836,
+      "main_to_ready_ms": 440.248
+    }
+  ],
+  "summary": {
+    "samples": 10,
+    "median_ms": 437.10109999999986,
+    "target_ms": 1000,
+    "passed": true
+  }
+}

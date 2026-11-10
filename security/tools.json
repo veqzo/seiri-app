@@ -1,0 +1,4 @@
+{
+  "cargo-audit": "0.23.0",
+  "cargo-deny": "0.20.2"
+}

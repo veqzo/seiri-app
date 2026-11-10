@@ -1,0 +1,48 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { generateCss } from "./build-tokens.mjs";
+
+const root = new URL("../", import.meta.url);
+const json = async (path) =>
+  JSON.parse(await readFile(new URL(path, root), "utf8"));
+
+test("both themes use the approved token values and generated CSS is current", async () => {
+  const tokens = await json("design/design-tokens.json");
+  const css = generateCss();
+  assert.equal(
+    await readFile(new URL("apps/desktop/src/tokens.css", root), "utf8"),
+    css,
+  );
+  for (const theme of ["light", "dark"]) {
+    const block = css.split(`:root[data-theme="${theme}"] {`)[1].split("}")[0];
+    assert.ok(
+      block.includes(`--primary: ${tokens.color[theme].accent.$value};`),
+    );
+    assert.ok(
+      block.includes(`--background: ${tokens.color[theme].bg.$value};`),
+    );
+    assert.ok(
+      block.includes(`--secondary: ${tokens.color[theme].panel2.$value};`),
+    );
+  }
+});
+
+test("production shell has no network, inline scripts, plugins or IPC grants", async () => {
+  const config = await json("apps/desktop/src-tauri/tauri.conf.json");
+  const directives = Object.fromEntries(
+    config.app.security.csp.split(";").map((part) => {
+      const [name, ...values] = part.trim().split(/\s+/);
+      return [name, values];
+    }),
+  );
+  assert.deepEqual(directives["default-src"], ["'none'"]);
+  assert.deepEqual(directives["script-src"], ["'self'"]);
+  assert.deepEqual(directives["style-src"], ["'self'"]);
+  assert.deepEqual(directives["font-src"], ["'self'"]);
+  assert.deepEqual(directives["connect-src"], ["'none'"]);
+  assert.deepEqual(config.app.security.capabilities, []);
+  assert.equal(config.app.withGlobalTauri, false);
+  assert.equal(config.app.windows[0].decorations, true);
+  assert.equal(config.plugins, undefined);
+});

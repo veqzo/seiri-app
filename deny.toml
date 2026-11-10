@@ -1,0 +1,34 @@
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+
+[licenses]
+confidence-threshold = 0.8
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC0-1.0", "BSL-1.0", "MPL-2.0", "AGPL-3.0-only"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+  { name = "async-openai" },
+  { name = "openai" },
+  { name = "openai-api" },
+  { name = "openai-api-rs" },
+  { name = "anthropic" },
+  { name = "anthropic-sdk" },
+  { name = "anthropic-async" },
+  { name = "rig-core" },
+  { name = "genai" },
+  { name = "ollama-rs" },
+  { name = "mistralrs" },
+  { name = "llm" },
+  { name = "llm-chain" },
+  { name = "rust-genai" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

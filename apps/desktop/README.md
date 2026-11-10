@@ -1,7 +1,14 @@
 # apps/desktop
 
-Tauri 2 shell and React + TypeScript UI (Tailwind, shadcn/ui, xterm.js, CodeMirror 6). Created in P0 ([ROADMAP.md](https://github.com/veqzo/seiri/blob/main/ROADMAP.md)).
+**TL;DR**
+- Desktop entry point: frontend in `src/`, native shell in `src-tauri/`.
+- shadcn component aliases are configured in `components.json`.
+- Status, run commands and prerequisites are in the [app README](../../README.md).
 
-- The UI follows [DESIGN.md](https://github.com/veqzo/seiri/blob/main/DESIGN.md) and the design tokens in the meta repo.
+- The UI follows [DESIGN.md](https://github.com/veqzo/seiri/blob/main/DESIGN.md). The build uses the local token snapshot in `design/design-tokens.json` at the app root.
 - Strict CSP and minimal Tauri permissions from day one.
-- The UI calls the Rust core only through typed Tauri commands.
+- The foundation exposes no Tauri commands. Later core access must use typed commands with explicit permissions.
+
+## Open questions
+
+- Custom title bar controls remain outside the first foundation slice.

@@ -28,7 +28,7 @@ test("both themes use the approved token values and generated CSS is current", a
   }
 });
 
-test("production shell has no network, inline scripts, plugins or IPC grants", async () => {
+test("production shell permits only local IPC and scoped profile commands", async () => {
   const config = await json("apps/desktop/src-tauri/tauri.conf.json");
   const directives = Object.fromEntries(
     config.app.security.csp.split(";").map((part) => {
@@ -40,8 +40,26 @@ test("production shell has no network, inline scripts, plugins or IPC grants", a
   assert.deepEqual(directives["script-src"], ["'self'"]);
   assert.deepEqual(directives["style-src"], ["'self'"]);
   assert.deepEqual(directives["font-src"], ["'self'"]);
-  assert.deepEqual(directives["connect-src"], ["'none'"]);
-  assert.deepEqual(config.app.security.capabilities, []);
+  assert.deepEqual(directives["connect-src"], ["ipc:", "http://ipc.localhost"]);
+  assert.deepEqual(config.app.security.capabilities, ["profiles"]);
+  const capability = await json(
+    "apps/desktop/src-tauri/capabilities/profiles.json",
+  );
+  assert.deepEqual(capability.windows, ["main"]);
+  assert.equal(capability.remote, undefined);
+  assert.deepEqual(capability.permissions, [
+    "allow-list-profiles",
+    "allow-create-profile",
+    "allow-rename-profile",
+    "allow-duplicate-profile",
+    "allow-load-profile-references",
+    "allow-save-profile-references",
+    "allow-list-library",
+    "allow-preview-library-item",
+    "allow-import-claude-library",
+    "allow-import-claude-mcp",
+    "allow-preview-profile-activation",
+  ]);
   assert.equal(config.app.withGlobalTauri, false);
   assert.equal(config.app.windows[0].decorations, true);
   assert.equal(config.plugins, undefined);

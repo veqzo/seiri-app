@@ -6,10 +6,13 @@ import {
   LockKeyhole,
   Monitor,
   Moon,
-  ShieldCheck,
   Sun,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Profiles } from "@/components/profiles";
+import { useProfiles } from "@/lib/profiles";
+import { Library as LibraryPage } from "@/components/library";
+import { useLibrary } from "@/lib/library";
 import {
   applyTheme,
   readTheme,
@@ -26,6 +29,10 @@ const themes = [
 
 export function App() {
   const [theme, setTheme] = useState<ThemePreference>(readTheme);
+  const profiles = useProfiles();
+  const library = useLibrary();
+  const [page, setPage] = useState<"profiles" | "library">("profiles");
+  const [editing, setEditing] = useState(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -57,19 +64,25 @@ export function App() {
 
       <aside className="sidebar" aria-label="Sidebar">
         <nav aria-label="Main navigation">
-          <a className="nav-item current" href="#main" aria-current="page">
+          <button
+            className={`nav-item${page === "profiles" ? " current" : ""}`}
+            disabled={editing}
+            onClick={() => setPage("profiles")}
+            aria-current={page === "profiles" ? "page" : undefined}
+          >
             <Layers3 aria-hidden="true" />
             <span>Profiles</span>
-            <span className="nav-count">0</span>
-          </a>
+            <span className="nav-count">{profiles.profiles.length}</span>
+          </button>
           <button
-            className="nav-item"
-            disabled
-            title="Library is not available in this build"
+            className={`nav-item${page === "library" ? " current" : ""}`}
+            disabled={editing}
+            onClick={() => setPage("library")}
+            aria-current={page === "library" ? "page" : undefined}
           >
             <Library aria-hidden="true" />
             <span>Library</span>
-            <span className="coming-soon">Soon</span>
+            <span className="nav-count">{library.items.length}</span>
           </button>
           <button
             className="nav-item"
@@ -83,7 +96,31 @@ export function App() {
         </nav>
         <div className="sidebar-profiles">
           <h2>Profiles</h2>
-          <p>No profiles added</p>
+          {profiles.profiles.length === 0 ? (
+            <p>
+              {profiles.loading
+                ? "Loading…"
+                : profiles.loadError
+                  ? "Profiles unavailable"
+                  : "No profiles added"}
+            </p>
+          ) : (
+            profiles.profiles.map((profile) => (
+              <button
+                key={profile.name}
+                className="sidebar-profile"
+                title={profile.name}
+                aria-pressed={profiles.selected?.name === profile.name}
+                disabled={profiles.loading || profiles.saving || editing}
+                onClick={() => {
+                  profiles.select(profile.name);
+                  setPage("profiles");
+                }}
+              >
+                {profile.name}
+              </button>
+            ))
+          )}
         </div>
         <div className="sidebar-footer">
           <LockKeyhole aria-hidden="true" />
@@ -95,31 +132,33 @@ export function App() {
       </aside>
 
       <main id="main" tabIndex={-1}>
-        <div className="page-heading">
-          <div>
-            <h1>Profiles</h1>
-            <p>Skills, MCP servers and instructions, organized by task.</p>
-          </div>
-          <span className="count-label">0 profiles</span>
+        <div className="mobile-navigation" role="group" aria-label="Pages">
+          <Button
+            variant="ghost"
+            disabled={editing}
+            aria-pressed={page === "profiles"}
+            onClick={() => setPage("profiles")}
+          >
+            Profiles
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={editing}
+            aria-pressed={page === "library"}
+            onClick={() => setPage("library")}
+          >
+            Library
+          </Button>
         </div>
-        <section
-          className="profile-region"
-          aria-labelledby="empty-title"
-          tabIndex={0}
-        >
-          <div className="empty-state">
-            <Layers3 className="empty-icon" aria-hidden="true" />
-            <h2 id="empty-title">No profiles yet</h2>
-            <p>Keep a separate agent setup for each kind of work.</p>
-            <p className="availability-note">
-              Profile import and creation will be available in a future build.
-            </p>
-          </div>
-          <div className="privacy-note">
-            <ShieldCheck aria-hidden="true" />
-            <p>Your agent configuration has not been read or changed.</p>
-          </div>
-        </section>
+        {page === "profiles" ? (
+          <Profiles
+            model={profiles}
+            library={library}
+            onEditingChange={setEditing}
+          />
+        ) : (
+          <LibraryPage model={library} />
+        )}
         <footer className="page-footer">
           <span>Appearance</span>
           <div className="theme-options" role="group" aria-label="Appearance">

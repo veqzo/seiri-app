@@ -62,6 +62,28 @@ pub struct ProfileSummary {
     pub instructions: Option<String>,
 }
 
+/// Editable library references only; settings and targets stay in the document.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProfileReferences {
+    pub mcp: Vec<String>,
+    pub skills: Vec<String>,
+    pub agents: Vec<String>,
+    pub commands: Vec<String>,
+    pub instructions: Option<String>,
+}
+
+impl ProfileSummary {
+    pub fn references(&self) -> ProfileReferences {
+        ProfileReferences {
+            mcp: self.mcp.clone(),
+            skills: self.skills.clone(),
+            agents: self.agents.clone(),
+            commands: self.commands.clone(),
+            instructions: self.instructions.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProfileField {
     Name,
@@ -145,6 +167,17 @@ impl ProfileDocument {
         &self.summary
     }
 
+    /// Presence only: preview must not expose opaque settings values.
+    pub fn has_activation_overlays(&self) -> (bool, bool) {
+        let nonempty = |key| {
+            self.document
+                .get(key)
+                .and_then(Item::as_table_like)
+                .is_some_and(|table| !table.is_empty())
+        };
+        (nonempty("settings"), nonempty("mcp_tools"))
+    }
+
     /// Validation failures leave both the document and summary unchanged.
     pub fn rename(&mut self, name: &str) -> Result<(), ProfileError> {
         if !valid_item_name(name) {
@@ -179,6 +212,70 @@ impl ProfileDocument {
 
     pub fn to_toml(&self) -> String {
         self.source.clone()
+    }
+
+    /// Failed validation leaves the original source and summary unchanged.
+    pub fn set_references(&mut self, references: &ProfileReferences) -> Result<(), ProfileError> {
+        if &self.summary.references() == references {
+            return Ok(());
+        }
+        let input_bytes = references
+            .skills
+            .iter()
+            .chain(&references.mcp)
+            .chain(&references.agents)
+            .chain(&references.commands)
+            .chain(references.instructions.iter())
+            .try_fold(0usize, |total, value| total.checked_add(value.len() + 4));
+        if input_bytes.is_none_or(|bytes| bytes > MAX_PROFILE_BYTES) {
+            return Err(ProfileError::TooLarge);
+        }
+        let mut document = self.document.clone();
+        for (field, values, previous) in [
+            ("mcp", &references.mcp, &self.summary.mcp),
+            ("skills", &references.skills, &self.summary.skills),
+            ("agents", &references.agents, &self.summary.agents),
+            ("commands", &references.commands, &self.summary.commands),
+        ] {
+            if values == previous {
+                continue;
+            }
+            let old_array = document
+                .get(field)
+                .and_then(Item::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut array = old_array.clone();
+            array.clear();
+            for name in values {
+                if let Some(old_value) = old_array
+                    .iter()
+                    .find(|value| value.as_str() == Some(name.as_str()))
+                {
+                    array.push_formatted(old_value.clone());
+                } else {
+                    array.push(name.as_str());
+                }
+            }
+            let mut value = Value::Array(array);
+            if let Some(old) = document.get(field).and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            document[field] = Item::Value(value);
+        }
+        if references.instructions != self.summary.instructions {
+            if let Some(name) = &references.instructions {
+                let mut value = Value::from(name.as_str());
+                if let Some(old) = document.get("instructions").and_then(Item::as_value) {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                document["instructions"] = Item::Value(value);
+            } else {
+                document.remove("instructions");
+            }
+        }
+        *self = Self::parse(&document.to_string())?;
+        Ok(())
     }
 }
 

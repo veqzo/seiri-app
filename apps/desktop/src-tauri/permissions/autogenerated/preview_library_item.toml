@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-library-item"
+description = "Enables the preview_library_item command without any pre-configured scope."
+commands.allow = ["preview_library_item"]
+
+[[permission]]
+identifier = "deny-preview-library-item"
+description = "Denies the preview_library_item command without any pre-configured scope."
+commands.deny = ["preview_library_item"]

@@ -1,0 +1,624 @@
+//! Recoverable file-only transactions. No IPC, MCP config, keyring or process access.
+use crate::{
+    profile_store::{unique_id, validate_name},
+    safe_fs,
+};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const MAX_FILES: usize = 4096;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MANIFEST: usize = 2 * 1024 * 1024;
+const PENDING: &str = "activation-pending.json";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TargetFile {
+    Instructions,
+    Agent {
+        name: String,
+    },
+    Command {
+        name: String,
+    },
+    Skill {
+        name: String,
+        components: Vec<String>,
+    },
+}
+impl TargetFile {
+    fn path(&self) -> Result<PathBuf, TransactionError> {
+        let named = |folder: &str, name: &str| {
+            validate_name(name).map_err(|_| TransactionError::Invalid)?;
+            Ok(Path::new(folder).join(format!("{name}.md")))
+        };
+        let path = match self {
+            Self::Instructions => PathBuf::from("CLAUDE.md"),
+            Self::Agent { name } => named("agents", name)?,
+            Self::Command { name } => named("commands", name)?,
+            Self::Skill { name, components } => {
+                validate_name(name).map_err(|_| TransactionError::Invalid)?;
+                if components.is_empty() || components.len() > 8 {
+                    return Err(TransactionError::Invalid);
+                }
+                let mut path = Path::new("skills").join(name);
+                for component in components {
+                    if !portable(component) {
+                        return Err(TransactionError::Invalid);
+                    }
+                    path.push(component);
+                }
+                path
+            }
+        };
+        if path
+            .components()
+            .any(|part| !part.as_os_str().to_str().is_some_and(portable))
+        {
+            return Err(TransactionError::Invalid);
+        }
+        Ok(path)
+    }
+    fn limit(&self) -> usize {
+        match self {
+            Self::Skill { components, .. }
+                if components.last().is_some_and(|name| name != "SKILL.md") =>
+            {
+                1024 * 1024
+            }
+            _ => 256 * 1024,
+        }
+    }
+}
+
+fn portable(name: &str) -> bool {
+    !name.is_empty()
+        && name.is_ascii()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && safe_fs::permitted_component(name)
+        && !name.contains('~')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "\\/<>\"|?*".contains(c))
+}
+
+/// Caller-owned bytes. Intentionally no Debug or serialization of content.
+pub struct FileChange {
+    pub target: TargetFile,
+    pub expected: Option<Vec<u8>>,
+    pub replacement: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransactionError {
+    Invalid,
+    Limit,
+    Conflict,
+    Unavailable,
+    RecoveryRequired,
+    NoChanges,
+}
+impl std::fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "The file transaction contains an invalid or unsafe target.",
+            Self::Limit => "The file transaction exceeds its file or size limit.",
+            Self::Conflict => "An agent file changed. Rebuild the plan before trying again.",
+            Self::Unavailable => "The file transaction is unavailable. Check local permissions and free space.",
+            Self::RecoveryRequired => "A pending file transaction needs recovery. Keep its local backup and resolve recovery before retrying.",
+            Self::NoChanges => "The file transaction has no changes to apply.",
+        })
+    }
+}
+impl std::error::Error for TransactionError {}
+fn unavailable(_: io::Error) -> TransactionError {
+    TransactionError::Unavailable
+}
+
+pub struct TransactionRecord {
+    pub id: String,
+    pub files: usize,
+}
+pub enum Recovery {
+    NothingPending,
+    RolledBack(TransactionRecord),
+    Completed(TransactionRecord),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    target: TargetFile,
+    before: Option<usize>,
+    after: Option<usize>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: u8,
+    id: String,
+    entries: Vec<Entry>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    id: String,
+}
+
+/// Existing trusted roots only. It is never constructed from frontend paths.
+pub struct FileTransactions {
+    seiri: Dir,
+    claude: Dir,
+}
+impl FileTransactions {
+    pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
+        Ok(Self {
+            seiri: safe_fs::open_root(seiri_root).map_err(unavailable)?,
+            claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
+        })
+    }
+
+    pub fn apply(&self, changes: Vec<FileChange>) -> Result<TransactionRecord, TransactionError> {
+        self.apply_with(changes, |_| Ok(()))
+    }
+
+    fn apply_with(
+        &self,
+        changes: Vec<FileChange>,
+        before_write: impl FnMut(usize) -> Result<(), TransactionError>,
+    ) -> Result<TransactionRecord, TransactionError> {
+        let _lock = self.lock()?;
+        self.apply_locked(changes, before_write)
+    }
+
+    fn apply_locked(
+        &self,
+        mut changes: Vec<FileChange>,
+        mut before_write: impl FnMut(usize) -> Result<(), TransactionError>,
+    ) -> Result<TransactionRecord, TransactionError> {
+        if self.pending()?.is_some() {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        validate_changes(&changes)?;
+        changes.retain(|change| change.expected != change.replacement);
+        if changes.is_empty() {
+            return Err(TransactionError::NoChanges);
+        }
+        for change in &changes {
+            self.check(change, &change.expected)?;
+        }
+        let id = unique_id();
+        let backups = child(&self.seiri, "backups", true)?;
+        // Exclusive record directory: no operation can overwrite a previous backup.
+        backups.create_dir(&id).map_err(unavailable)?;
+        let record = child(&backups, &id, false)?;
+        record.create_dir("activation").map_err(unavailable)?;
+        let record = child(&record, "activation", false)?;
+        let before = child(&record, "before", true)?;
+        let after = child(&record, "after", true)?;
+        let manifest = Manifest {
+            version: 1,
+            id: id.clone(),
+            entries: changes
+                .iter()
+                .map(|change| Entry {
+                    target: change.target.clone(),
+                    before: change.expected.as_ref().map(Vec::len),
+                    after: change.replacement.as_ref().map(Vec::len),
+                })
+                .collect(),
+        };
+        let encoded = serde_json::to_vec(&manifest).map_err(|_| TransactionError::Invalid)?;
+        if encoded.len() > MAX_MANIFEST {
+            return Err(TransactionError::Limit);
+        }
+        for (index, change) in changes.iter().enumerate() {
+            if let Some(bytes) = &change.expected {
+                publish(&before, &format!("{index}.bin"), bytes)?;
+            }
+            if let Some(bytes) = &change.replacement {
+                publish(&after, &format!("{index}.bin"), bytes)?;
+            }
+        }
+        publish(&record, "manifest.json", &encoded)?;
+        let pointer = serde_json::to_vec(&Pending { id: id.clone() })
+            .map_err(|_| TransactionError::Invalid)?;
+        publish(&self.seiri, PENDING, &pointer).map_err(|_| TransactionError::RecoveryRequired)?;
+        let result = (|| {
+            // Recheck the entire plan after the durable backup and lock exist.
+            for change in &changes {
+                self.check(change, &change.expected)?;
+            }
+            for (index, change) in changes.iter().enumerate() {
+                before_write(index)?;
+                self.check(change, &change.expected)?;
+                self.write(&change.target, change.replacement.as_deref())?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                // Once completion publication is attempted, recovery decides whether
+                // the durable marker committed. Never roll back past this boundary.
+                publish(&record, "completed", b"1")
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                self.clear_pending()?;
+                Ok(TransactionRecord {
+                    id,
+                    files: changes.len(),
+                })
+            }
+            Err(error) => {
+                self.rollback(&changes)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                publish(&record, "rolled-back", b"1")
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                self.clear_pending()?;
+                Err(error)
+            }
+        }
+    }
+
+    pub fn undo(&self, id: &str) -> Result<TransactionRecord, TransactionError> {
+        let _lock = self.lock()?;
+        if self.pending()?.is_some() {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let (record, changes) = self.load(id)?;
+        if !marker(&record, "completed")? || marker(&record, "rolled-back")? {
+            return Err(TransactionError::Invalid);
+        }
+        self.apply_locked(
+            changes
+                .into_iter()
+                .map(|change| FileChange {
+                    target: change.target,
+                    expected: change.replacement,
+                    replacement: change.expected,
+                })
+                .collect(),
+            |_| Ok(()),
+        )
+    }
+
+    /// Explicit only. Nothing reads or changes agent files automatically on startup.
+    pub fn recover(&self) -> Result<Recovery, TransactionError> {
+        let _lock = self.lock()?;
+        let Some(pending) = self.pending()? else {
+            return Ok(Recovery::NothingPending);
+        };
+        let (record, changes) = self
+            .load(&pending.id)
+            .map_err(|_| TransactionError::RecoveryRequired)?;
+        let result = TransactionRecord {
+            id: pending.id,
+            files: changes.len(),
+        };
+        let completed = marker(&record, "completed")?;
+        let rolled_back = marker(&record, "rolled-back")?;
+        if completed && rolled_back {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        if completed {
+            self.clear_pending()?;
+            return Ok(Recovery::Completed(result));
+        }
+        self.rollback(&changes)
+            .map_err(|_| TransactionError::RecoveryRequired)?;
+        if !marker(&record, "rolled-back")? {
+            publish(&record, "rolled-back", b"1")
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+        }
+        self.clear_pending()?;
+        Ok(Recovery::RolledBack(result))
+    }
+
+    fn pending(&self) -> Result<Option<Pending>, TransactionError> {
+        match safe_fs::read(&self.seiri, Path::new(PENDING), 256) {
+            Ok(bytes) => {
+                let pointer: Pending = serde_json::from_slice(&bytes)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                if !valid_id(&pointer.id) {
+                    return Err(TransactionError::RecoveryRequired);
+                }
+                Ok(Some(pointer))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(TransactionError::RecoveryRequired),
+        }
+    }
+
+    fn lock(&self) -> Result<std::fs::File, TransactionError> {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        let file = self
+            .seiri
+            .open_with("activation.lock", &options)
+            .map_err(unavailable)?;
+        let metadata = file.metadata().map_err(unavailable)?;
+        if !metadata.is_file()
+            || metadata.is_symlink()
+            || cap_fs_ext::MetadataExt::nlink(&metadata) != 1
+        {
+            return Err(TransactionError::Invalid);
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(TransactionError::Invalid);
+            }
+        }
+        let file = file.into_std();
+        fs4::FileExt::try_lock(&file).map_err(|_| TransactionError::RecoveryRequired)?;
+        Ok(file)
+    }
+    fn clear_pending(&self) -> Result<(), TransactionError> {
+        self.seiri
+            .remove_file(PENDING)
+            .map_err(|_| TransactionError::RecoveryRequired)
+    }
+    fn check(
+        &self,
+        change: &FileChange,
+        expected: &Option<Vec<u8>>,
+    ) -> Result<(), TransactionError> {
+        if &self.read(&change.target)? != expected {
+            return Err(TransactionError::Conflict);
+        }
+        Ok(())
+    }
+    fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
+        match safe_fs::read(&self.claude, &target.path()?, target.limit()) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(TransactionError::Invalid),
+        }
+    }
+    fn write(&self, target: &TargetFile, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
+        let path = target.path()?;
+        let mut parent = self.claude.try_clone().map_err(unavailable)?;
+        for part in path.parent().ok_or(TransactionError::Invalid)?.components() {
+            parent = child(
+                &parent,
+                part.as_os_str().to_str().ok_or(TransactionError::Invalid)?,
+                bytes.is_some(),
+            )?;
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(TransactionError::Invalid)?;
+        match bytes {
+            Some(bytes) => atomic_file(&parent, name, bytes, false),
+            None => match parent.remove_file(name) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(unavailable(error)),
+            },
+        }
+    }
+    fn rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
+        // Check all targets before any restoration; unknown edits must not be overwritten.
+        for change in changes {
+            let current = self.read(&change.target)?;
+            if current != change.expected && current != change.replacement {
+                return Err(TransactionError::Conflict);
+            }
+        }
+        for change in changes.iter().rev() {
+            let current = self.read(&change.target)?;
+            if current == change.expected {
+                continue;
+            }
+            if current != change.replacement {
+                return Err(TransactionError::Conflict);
+            }
+            self.write(&change.target, change.expected.as_deref())?;
+        }
+        Ok(())
+    }
+    fn load(&self, id: &str) -> Result<(Dir, Vec<FileChange>), TransactionError> {
+        if !valid_id(id) {
+            return Err(TransactionError::Invalid);
+        }
+        let record = safe_fs::open_dir(
+            &self.seiri,
+            &Path::new("backups").join(id).join("activation"),
+        )
+        .map_err(unavailable)?;
+        let bytes = safe_fs::read(&record, Path::new("manifest.json"), MAX_MANIFEST)
+            .map_err(unavailable)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
+        if manifest.version != 1
+            || manifest.id != id
+            || manifest.entries.is_empty()
+            || manifest.entries.len() > MAX_FILES
+        {
+            return Err(TransactionError::Invalid);
+        }
+        let mut total = 0usize;
+        let mut targets = Vec::new();
+        for entry in &manifest.entries {
+            targets.push(entry.target.path()?);
+            for len in [entry.before, entry.after].into_iter().flatten() {
+                if len > entry.target.limit() {
+                    return Err(TransactionError::Limit);
+                }
+                total = total.checked_add(len).ok_or(TransactionError::Limit)?;
+                if total > MAX_BYTES {
+                    return Err(TransactionError::Limit);
+                }
+            }
+        }
+        validate_paths(&targets)?;
+        let before = child(&record, "before", false)?;
+        let after = child(&record, "after", false)?;
+        let mut changes = Vec::new();
+        for (index, entry) in manifest.entries.into_iter().enumerate() {
+            let read = |dir: &Dir,
+                        length: Option<usize>|
+             -> Result<Option<Vec<u8>>, TransactionError> {
+                length
+                    .map(|length| {
+                        let bytes = safe_fs::read(dir, Path::new(&format!("{index}.bin")), length)
+                            .map_err(unavailable)?;
+                        if bytes.len() != length {
+                            return Err(TransactionError::Invalid);
+                        }
+                        Ok(bytes)
+                    })
+                    .transpose()
+            };
+            changes.push(FileChange {
+                expected: read(&before, entry.before)?,
+                replacement: read(&after, entry.after)?,
+                target: entry.target,
+            });
+        }
+        Ok((record, changes))
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 80
+        && id.split('-').count() == 3
+        && id
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+fn marker(dir: &Dir, name: &str) -> Result<bool, TransactionError> {
+    match safe_fs::read(dir, Path::new(name), 1) {
+        Ok(bytes) if bytes == b"1" => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        _ => Err(TransactionError::RecoveryRequired),
+    }
+}
+fn validate_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
+    if changes.len() > MAX_FILES {
+        return Err(TransactionError::Limit);
+    }
+    let mut total = 0usize;
+    let mut paths = Vec::new();
+    for change in changes {
+        paths.push(change.target.path()?);
+        for bytes in [&change.expected, &change.replacement]
+            .into_iter()
+            .flatten()
+        {
+            if bytes.len() > change.target.limit() {
+                return Err(TransactionError::Limit);
+            }
+            total = total
+                .checked_add(bytes.len())
+                .ok_or(TransactionError::Limit)?;
+            if total > MAX_BYTES {
+                return Err(TransactionError::Limit);
+            }
+        }
+    }
+    validate_paths(&paths)
+}
+fn validate_paths(paths: &[PathBuf]) -> Result<(), TransactionError> {
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let normalized = path
+            .iter()
+            .map(|part| part.to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !seen.insert(normalized) {
+            return Err(TransactionError::Invalid);
+        }
+    }
+    if seen.iter().any(|path| {
+        path.rmatch_indices('/')
+            .any(|(index, _)| seen.contains(&path[..index]))
+    }) {
+        return Err(TransactionError::Invalid);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+fn child(parent: &Dir, name: &str, create: bool) -> Result<Dir, TransactionError> {
+    match parent.open_dir_nofollow(name) {
+        Ok(dir) => safe_fs::checked_directory(dir).map_err(unavailable),
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            parent.create_dir(name).map_err(unavailable)?;
+            safe_fs::checked_directory(parent.open_dir_nofollow(name).map_err(unavailable)?)
+                .map_err(unavailable)
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+fn publish(dir: &Dir, name: &str, bytes: &[u8]) -> Result<(), TransactionError> {
+    atomic_file(dir, name, bytes, true)
+}
+fn atomic_file(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    no_clobber: bool,
+) -> Result<(), TransactionError> {
+    atomic_file_with(dir, name, bytes, no_clobber, || {})
+}
+
+fn atomic_file_with(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    no_clobber: bool,
+    after_publish: impl FnOnce(),
+) -> Result<(), TransactionError> {
+    // The caller holds the OS transaction lock, or owns a fresh exclusive
+    // backup directory. Never create a second link to a journal file.
+    if no_clobber {
+        match dir.symlink_metadata(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(TransactionError::Unavailable),
+        }
+    }
+    let temporary = format!(".seiri-{}.tmp", unique_id());
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = dir.open_with(&temporary, &options).map_err(unavailable)?;
+    let result = (|| {
+        file.write_all(bytes).map_err(unavailable)?;
+        file.sync_all().map_err(unavailable)?;
+        drop(file);
+        dir.rename(&temporary, dir, name).map_err(unavailable)?;
+        after_publish();
+        Ok(())
+    })();
+    let _ = dir.remove_file(&temporary);
+    result
+}

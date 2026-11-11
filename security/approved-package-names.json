@@ -539,6 +539,7 @@
     "foreign-types-shared",
     "form_urlencoded",
     "fs-set-times",
+    "fs4",
     "futures-channel",
     "futures-core",
     "futures-executor",

@@ -2,6 +2,7 @@
 
 pub mod activation;
 pub mod adapters;
+pub mod file_transactions;
 pub mod library;
 pub mod mcp;
 pub mod profile_store;

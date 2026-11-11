@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undo-profile-activation"
+description = "Enables the undo_profile_activation command without any pre-configured scope."
+commands.allow = ["undo_profile_activation"]
+
+[[permission]]
+identifier = "deny-undo-profile-activation"
+description = "Denies the undo_profile_activation command without any pre-configured scope."
+commands.deny = ["undo_profile_activation"]

@@ -395,6 +395,111 @@ h1 {
   font-size: var(--font-size-secondary);
   margin: 6px 0 0;
 }
+.activation-plan {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.activation-plan h3,
+.activation-plan h4 {
+  margin: 0 0 10px;
+  font-size: var(--font-size-body);
+  font-weight: 600;
+}
+.activation-plan h4 {
+  margin-top: 18px;
+}
+.activation-controls {
+  margin: 16px 0;
+}
+.activation-blockers {
+  color: var(--warning);
+  margin: 12px 0;
+  padding-left: 18px;
+}
+.activation-blockers li + li {
+  margin-top: 8px;
+}
+.activation-file-changes {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+.activation-file-changes li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--font-size-secondary);
+}
+.activation-file-changes .activation-target {
+  margin: 0;
+}
+.activation-success {
+  color: var(--success);
+  margin: 8px 0 16px;
+}
+.activation-dialog::backdrop {
+  background: var(--scrim);
+}
+.activation-dialog {
+  margin: auto;
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-dialog-token);
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-overlay);
+}
+.activation-dialog-title {
+  margin: 0 0 12px;
+  font-size: var(--font-size-dialog-title);
+  font-weight: 600;
+}
+.activation-dialog .activation-dialog-title {
+  font-family: var(--font-family-ui);
+}
+.activation-confirm-facts {
+  margin: 16px 0;
+}
+.activation-confirm-facts > div {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 12px;
+  padding: 6px 0;
+}
+.activation-confirm-facts dt {
+  color: var(--muted-foreground);
+}
+.activation-confirm-facts dd {
+  margin: 0;
+  font-family: var(--font-family-mono);
+  overflow-wrap: anywhere;
+}
+.activation-session-warning {
+  margin: 16px 0;
+  padding: 12px;
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-radius: var(--radius-md-token);
+}
+.activation-ack {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.activation-ack input {
+  flex-shrink: 0;
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+}
 .profile-facts > div {
   display: grid;
   grid-template-columns: 140px minmax(0, 1fr);

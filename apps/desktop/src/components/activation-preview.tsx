@@ -15,7 +15,18 @@ interface Preview {
   }[];
   settingsDeferred: boolean;
   toolRulesDeferred: boolean;
+  activation?: {
+    token: string | null;
+    activeProfile: string | null;
+    undoTransaction: string | null;
+    recoveryRequired: boolean;
+    blockers: string[];
+    changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
+    managedFiles: number;
+  };
 }
+type Operation = "apply" | "undo" | "recover";
+const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation" };
 const labels = {
   create: "Would create",
   unchanged: "Unchanged",
@@ -29,6 +40,9 @@ const reasons = {
   instructionSections: "Agent-specific instruction sections need a supported conversion.",
   mcpWriterPending: "MCP activation is not available yet. Protected values were not accessed.",
 };
+function comparisonKey(preview: Preview) {
+  return JSON.stringify({ ...preview, activation: preview.activation ? { ...preview.activation, token: null } : undefined });
+}
 
 export function ActivationPreview({ name, onClose }: { name: string; onClose: () => void }) {
   const [request, setRequest] = useState(0);
@@ -36,12 +50,27 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState("");
+  const [confirmation, setConfirmation] = useState<Operation | null>(null);
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState("");
+  const [actionError, setActionError] = useState("");
+  const actionButton = useRef<HTMLButtonElement | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
   const previous = useRef<Preview | null>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     closeButton.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (confirmation && !dialog.current?.open) dialog.current?.showModal();
+    if (!confirmation && dialog.current?.open) {
+      dialog.current.close();
+      (actionButton.current?.isConnected ? actionButton.current : closeButton.current)?.focus();
+    }
+  }, [confirmation]);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,7 +81,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
       .then(([result]) => {
         if (cancelled) return;
         if (request > 0) {
-          setFeedback(previous.current && JSON.stringify(previous.current) === JSON.stringify(result)
+          setFeedback(previous.current && comparisonKey(previous.current) === comparisonKey(result)
             ? "Preview refreshed. Result unchanged."
             : "Preview refreshed. Result updated.");
         }
@@ -73,12 +102,59 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
     setLoading(true);
     setFeedback("");
     setError("");
+    setActionError("");
     setRequest((value) => value + 1);
   }
 
+  function confirm(action: Operation, button: HTMLButtonElement) {
+    actionButton.current = button;
+    setAcknowledged(false);
+    setActionError("");
+    setConfirmation(action);
+  }
+
+  async function execute() {
+    if (!confirmation || !acknowledged || operation || loading || error) return;
+    const action = confirmation;
+    const activation = result?.activation;
+    if (!activation) return;
+    setOperation(action);
+    setActionError("");
+    setActionFeedback("");
+    try {
+      const args = action === "apply"
+        ? { token: activation.token, acknowledged: true }
+        : action === "undo"
+          ? { transactionId: activation.undoTransaction, acknowledged: true }
+          : { acknowledged: true };
+      await invoke(`${action}_profile_activation`, args);
+      setActionFeedback(action === "apply"
+        ? "File profile activated. A local backup was saved."
+        : action === "undo"
+          ? "Activation undone. Previous files and active profile restored."
+          : "Activation recovery completed. Review the refreshed state.");
+      setConfirmation(null);
+      setResult(null);
+      previous.current = null;
+      refresh();
+    } catch (error: unknown) {
+      setActionError(storageError(error));
+      setConfirmation(null);
+      // A failed apply consumes its token. Only a new preview can offer Apply again.
+      if (result?.activation) setResult({ ...result, activation: { ...result.activation, token: null } });
+    } finally {
+      setOperation(null);
+      setAcknowledged(false);
+    }
+  }
+
+  const activation = result?.activation;
+  const canApply = !!activation?.token && activation.blockers.length === 0 && !activation.recoveryRequired;
+  const busy = loading || !!operation;
+
   return (
     <div className="profile-detail activation-preview" onKeyDown={(event) => {
-      if (event.key === "Escape") { event.stopPropagation(); onClose(); }
+      if (event.key === "Escape") { event.stopPropagation(); if (!operation && !confirmation) onClose(); }
     }}>
       <div className="profile-detail-heading">
         <div>
@@ -86,15 +162,17 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
           <p className="activation-profile" title={name}>{name} · Claude Code</p>
         </div>
         <div className="profile-actions">
-          <Button variant="outline" disabled={loading} onClick={refresh}>
+          <Button variant="outline" disabled={busy} onClick={refresh}>
             <RefreshCw aria-hidden="true" className={loading ? "motion-safe:animate-spin" : undefined} />
             {loading && request > 0 ? "Refreshing…" : "Refresh preview"}
           </Button>
-          <Button ref={closeButton} variant="outline" onClick={onClose}>Close preview</Button>
+          <Button ref={closeButton} variant="outline" disabled={!!operation} onClick={onClose}>Close preview</Button>
         </div>
       </div>
       <p className="profile-notice">Compare selected files with your global Claude Code setup. This preview changes no files.</p>
       <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? `${result.rows.length} selected ${result.rows.length === 1 ? "item" : "items"} reviewed.` : "")}</p>
+      {actionFeedback && <p role="status" className="activation-success">{actionFeedback}</p>}
+      {actionError && <div role="alert" className="profile-error"><p>{actionError}</p><Button variant="outline" disabled={busy} onClick={refresh}>Refresh to retry</Button></div>}
       {error && <div role="alert" className="profile-error"><p>{error}</p><Button variant="outline" onClick={refresh}>Retry preview</Button></div>}
       {error && result && <p className="profile-notice">Refresh failed. Showing the previous result. Retry to check the current files.</p>}
       {result && <>
@@ -107,8 +185,45 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
             </li>)}
           </ul>}
         {(result.settingsDeferred || result.toolRulesDeferred) && <p className="profile-notice">{[result.settingsDeferred && "Settings overlays", result.toolRulesDeferred && "MCP tool rules"].filter(Boolean).join(" and ")} are not compared yet.</p>}
-        <p className="profile-notice">Unselected files are outside this comparison. Running sessions are not checked. Activation, backup and undo are not available yet.</p>
+        {activation ? <section className="activation-plan" aria-label="File activation">
+          <h3>Claude Code files</h3>
+          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies configure new Claude Code sessions. MCP and settings activation remain unavailable.</p>
+          {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
+          {canApply && <>
+            <h4>Planned file changes</h4>
+            {activation.changes.length > 0 ? <ul className="activation-file-changes" aria-label="Planned file changes">{activation.changes.map((change) => <li key={change.target}><span className="activation-target">{change.target}</span><span>{({ create: "Create", replace: "Replace", restore: "Restore original", remove: "Remove managed file" })[change.action]}</span></li>)}</ul> : <p className="profile-notice">Files already match. Activation records this selection and its original baseline for later switches.</p>}
+            <p className="profile-notice">{activation.managedFiles} {activation.managedFiles === 1 ? "file" : "files"} will be managed. Previously managed files outside this selection return to their original state. Other files remain untouched.</p>
+          </>}
+          <div className="profile-actions activation-controls">
+            {canApply && <Button disabled={busy || !!error} onClick={(event) => confirm("apply", event.currentTarget)}>Activate file profile</Button>}
+            {activation.undoTransaction && !activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("undo", event.currentTarget)}>Undo activation</Button>}
+            {activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("recover", event.currentTarget)}>Recover activation</Button>}
+          </div>
+          <p className="profile-notice">Stop Claude Code sessions and external editing before applying, undoing or recovering files. Session detection is not available yet.</p>
+        </section> : <p className="profile-notice">Unselected files are outside this comparison. Running sessions are not checked. Activation, backup and undo are not available yet.</p>}
       </>}
+      <dialog ref={dialog} className="activation-dialog" aria-labelledby="activation-confirm-title" aria-describedby="activation-confirm-description" onCancel={(event) => {
+        event.preventDefault();
+        if (!operation) { setConfirmation(null); setAcknowledged(false); }
+      }} onKeyDown={(event) => { if (event.key === "Escape") event.stopPropagation(); }}>
+            <h2 id="activation-confirm-title" className="activation-dialog-title">{confirmation ? operationLabels[confirmation] : "File activation"}</h2>
+            <p id="activation-confirm-description" className="profile-notice">{confirmation === "apply"
+              ? `Apply the reviewed file changes for “${name}”? A backup will preserve the current files and active profile.`
+              : confirmation === "undo"
+                ? "Restore the files and active profile from before the last activation? Undo creates its own backup."
+                : "Resolve the pending transaction from its local backup? Incomplete writes are rolled back; completed writes are retained."}</p>
+            {confirmation === "apply" && activation && <dl className="activation-confirm-facts">
+              <div><dt>Profile</dt><dd>{activation.activeProfile ?? "None"} → {name}</dd></div>
+              <div><dt>Files to change</dt><dd>{activation.changes.length}</dd></div>
+            </dl>}
+            <p className="activation-session-warning">Running Claude sessions keep their existing context. Close them and stop external edits before continuing.</p>
+            <label className="activation-ack"><input type="checkbox" checked={acknowledged} disabled={!!operation} onChange={(event) => setAcknowledged(event.target.checked)} />I have closed Claude Code sessions and stopped external editing.</label>
+            <p role="status" className="profile-status">{operation ? "Updating files and backup state…" : ""}</p>
+            <div className="profile-actions activation-controls">
+              <Button variant="outline" autoFocus disabled={!!operation} onClick={() => { setConfirmation(null); setAcknowledged(false); }}>Cancel</Button>
+              <Button disabled={!acknowledged || busy || !!error} onClick={() => { void execute(); }}>{operation ? "Working…" : confirmation ? operationLabels[confirmation] : "Continue"}</Button>
+            </div>
+      </dialog>
     </div>
   );
 }

@@ -59,6 +59,9 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-import-claude-library",
     "allow-import-claude-mcp",
     "allow-preview-profile-activation",
+    "allow-apply-profile-activation",
+    "allow-undo-profile-activation",
+    "allow-recover-profile-activation",
   ]);
   assert.equal(config.app.withGlobalTauri, false);
   assert.equal(config.app.windows[0].decorations, true);

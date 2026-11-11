@@ -16,3 +16,4 @@ serde = { version = "1", features = ["derive"] }
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 startup-bench = []
+activation-smoke = []

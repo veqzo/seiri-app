@@ -1,0 +1,629 @@
+//! File-profile composition. Payloads remain native; state joins the file journal.
+use crate::{
+    activation::{self, Budget},
+    file_transactions::{
+        self, FileChange, FileTransactions, TargetFile, TransactionArchive, TransactionError,
+        TransactionRecord,
+    },
+    library::Kind,
+    profile_store::{unique_id, validate_name, ProfileStore},
+    profiles::{AgentId, ProfileDocument, Scope},
+    safe_fs,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+const MAX_READS: usize = 128 * 1024 * 1024;
+const MAX_ARCHIVES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActivationError {
+    Expired,
+    Unsupported,
+    Unavailable,
+    Conflict,
+    Limit,
+    Acknowledge,
+    RecoveryRequired,
+}
+impl std::fmt::Display for ActivationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Expired => "This activation preview expired or was already used. Refresh the preview before trying again.",
+            Self::Unsupported => "Activation supports global Claude file profiles only. Remove MCP entries, settings, tool rules, unsupported filenames and empty-only skill directories before retrying.",
+            Self::Unavailable => "Activation data is unavailable or unsafe. Check local files and backups, then refresh the preview.",
+            Self::Conflict => "The profile, library, active state or managed files changed. Refresh the preview before trying again.",
+            Self::Limit => "Activation exceeds its file, snapshot or archive limit. Reduce the profile contents before retrying.",
+            Self::Acknowledge => "Confirm that Claude Code sessions and external editing have stopped before changing files.",
+            Self::RecoveryRequired => "A pending activation needs recovery before another change can run.",
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct PlanCache {
+    cached: Option<CachedPlan>,
+}
+struct CachedPlan {
+    token: String,
+    created: std::time::Instant,
+    plan: PreparedActivation,
+}
+#[derive(Serialize)]
+pub struct PreparedView {
+    #[serde(flatten)]
+    pub view: ActivationView,
+    pub token: Option<String>,
+}
+impl PlanCache {
+    pub fn invalidate(&mut self) {
+        self.cached = None;
+    }
+    pub fn replace(&mut self, draft: Draft) -> Result<PreparedView, ActivationError> {
+        self.invalidate();
+        let token = if let Some(plan) = draft.plan {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(|_| ActivationError::Unavailable)?;
+            let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.cached = Some(CachedPlan {
+                token: token.clone(),
+                created: std::time::Instant::now(),
+                plan,
+            });
+            Some(token)
+        } else {
+            None
+        };
+        Ok(PreparedView {
+            view: draft.view,
+            token,
+        })
+    }
+    pub fn take(&mut self, token: &str) -> Result<PreparedActivation, ActivationError> {
+        self.take_at(token, std::time::Instant::now())
+    }
+    fn take_at(
+        &mut self,
+        token: &str,
+        now: std::time::Instant,
+    ) -> Result<PreparedActivation, ActivationError> {
+        let cached = self.cached.take().ok_or(ActivationError::Expired)?;
+        if token != cached.token
+            || now.saturating_duration_since(cached.created) > std::time::Duration::from_secs(300)
+        {
+            return Err(ActivationError::Expired);
+        }
+        Ok(cached.plan)
+    }
+}
+impl std::error::Error for ActivationError {}
+impl From<TransactionError> for ActivationError {
+    fn from(error: TransactionError) -> Self {
+        match error {
+            TransactionError::Conflict => Self::Conflict,
+            TransactionError::Limit => Self::Limit,
+            TransactionError::RecoveryRequired => Self::RecoveryRequired,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationView {
+    pub active_profile: Option<String>,
+    pub undo_transaction: Option<String>,
+    pub recovery_required: bool,
+    pub blockers: Vec<String>,
+    pub changes: Vec<ChangeSummary>,
+    pub managed_files: usize,
+}
+#[derive(Serialize)]
+pub struct ChangeSummary {
+    pub target: String,
+    pub action: &'static str,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Location {
+    record: String,
+    index: usize,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedFile {
+    target: TargetFile,
+    baseline: Location,
+    index: usize,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedState {
+    version: u8,
+    profile: String,
+    transaction: String,
+    files: Vec<ManagedFile>,
+}
+
+pub struct Draft {
+    pub view: ActivationView,
+    pub plan: Option<PreparedActivation>,
+}
+pub struct PreparedActivation {
+    profile: String,
+    profile_source: String,
+    id: String,
+    changes: Vec<FileChange>,
+    sources: BTreeMap<String, usize>,
+}
+struct Desired {
+    target: TargetFile,
+    bytes: Vec<u8>,
+}
+type DesiredFiles = BTreeMap<String, Desired>;
+
+pub fn prepare(store: &ProfileStore, seiri: &Path, claude: &Path, name: &str) -> Draft {
+    let mut view = ActivationView {
+        active_profile: None,
+        undo_transaction: None,
+        recovery_required: false,
+        blockers: vec![],
+        changes: vec![],
+        managed_files: 0,
+    };
+    let plan = (|| -> Result<PreparedActivation, ActivationError> {
+        let transactions = FileTransactions::open(seiri, claude)?;
+        view.recovery_required = transactions.has_pending()?;
+        if view.recovery_required {
+            return Err(ActivationError::RecoveryRequired);
+        }
+        let state_bytes = transactions.read(&TargetFile::ActivationState)?;
+        let state = parse_state(state_bytes.as_deref())?;
+        if let Some(state) = &state {
+            view.active_profile = Some(state.profile.clone());
+            view.undo_transaction = Some(state.transaction.clone());
+        }
+        let document = store.load(name).map_err(|_| ActivationError::Unavailable)?;
+        let mut desired = desired_files(&document, seiri)?;
+        let mut reads = desired.values().map(|file| file.bytes.len()).sum::<usize>()
+            + state_bytes.as_ref().map_or(0, Vec::len);
+        let mut archives = Archives {
+            store: &transactions,
+            records: BTreeMap::new(),
+            reads: &mut reads,
+        };
+        let mut old = BTreeMap::new();
+        if let Some(state) = state {
+            let archived = archives.state(&state.transaction)?;
+            if archived.as_ref() != state_bytes.as_ref() {
+                return Err(ActivationError::Conflict);
+            }
+            for file in state.files {
+                old.insert(key(&file.target)?, file);
+            }
+        }
+        let names: BTreeSet<_> = desired.keys().chain(old.keys()).cloned().collect();
+        if names.len() > 4095 {
+            return Err(ActivationError::Limit);
+        }
+        let id = unique_id();
+        let mut files = Vec::new();
+        let mut changes = Vec::new();
+        let mut sources = BTreeMap::new();
+        for name in names {
+            let wanted = desired.remove(&name);
+            let managed = old.remove(&name);
+            let target = wanted
+                .as_ref()
+                .map(|file| file.target.clone())
+                .or_else(|| managed.as_ref().map(|file| file.target.clone()))
+                .ok_or(ActivationError::Unavailable)?;
+            let current = transactions.read(&target)?;
+            charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
+            if let Some(file) = &managed {
+                let expected = archives.side(
+                    view.undo_transaction
+                        .as_deref()
+                        .ok_or(ActivationError::Unavailable)?,
+                    file.index,
+                    false,
+                    &target,
+                )?;
+                if expected.is_none() || current != expected {
+                    return Err(ActivationError::Conflict);
+                }
+            }
+            if target == TargetFile::Instructions
+                && current
+                    .as_ref()
+                    .is_some_and(|bytes| has_instruction_sections(bytes))
+            {
+                return Err(ActivationError::Unsupported);
+            }
+            let index = changes.len();
+            let restoring = wanted.is_none();
+            let replacement = if let Some(wanted) = wanted {
+                sources.insert(name, index);
+                let baseline = managed.map(|file| file.baseline).unwrap_or(Location {
+                    record: id.clone(),
+                    index,
+                });
+                files.push(ManagedFile {
+                    target: target.clone(),
+                    baseline,
+                    index,
+                });
+                Some(wanted.bytes)
+            } else {
+                let baseline = managed.ok_or(ActivationError::Unavailable)?.baseline;
+                archives.side(&baseline.record, baseline.index, true, &target)?
+            };
+            if current != replacement {
+                let action = if restoring {
+                    if replacement.is_some() {
+                        "restore"
+                    } else {
+                        "remove"
+                    }
+                } else if current.is_none() {
+                    "create"
+                } else {
+                    "replace"
+                };
+                view.changes.push(ChangeSummary {
+                    target: format!("~/.claude/{}", key(&target)?),
+                    action,
+                });
+            }
+            changes.push(FileChange {
+                target,
+                expected: current,
+                replacement,
+            });
+        }
+        view.managed_files = files.len();
+        let state = ManagedState {
+            version: 1,
+            profile: name.into(),
+            transaction: id.clone(),
+            files,
+        };
+        let encoded = serde_json::to_vec(&state).map_err(|_| ActivationError::Unavailable)?;
+        changes.push(FileChange {
+            target: TargetFile::ActivationState,
+            expected: state_bytes,
+            replacement: Some(encoded),
+        });
+        file_transactions::validate_changes(&changes)?;
+        Ok(PreparedActivation {
+            profile: name.into(),
+            profile_source: document.to_toml(),
+            id,
+            changes,
+            sources,
+        })
+    })();
+    match plan {
+        Ok(plan) => Draft {
+            view,
+            plan: Some(plan),
+        },
+        Err(error) => {
+            view.changes.clear();
+            view.blockers.push(error.to_string());
+            Draft { view, plan: None }
+        }
+    }
+}
+
+impl PreparedActivation {
+    pub fn apply(
+        self,
+        store: &ProfileStore,
+        seiri: &Path,
+        claude: &Path,
+        acknowledged: bool,
+    ) -> Result<TransactionRecord, ActivationError> {
+        acknowledge(acknowledged)?;
+        let document = store
+            .load(&self.profile)
+            .map_err(|_| ActivationError::Conflict)?;
+        if document.to_toml() != self.profile_source {
+            return Err(ActivationError::Conflict);
+        }
+        let desired = desired_files(&document, seiri).map_err(|_| ActivationError::Conflict)?;
+        if desired.len() != self.sources.len() {
+            return Err(ActivationError::Conflict);
+        }
+        for (key, index) in &self.sources {
+            if desired.get(key).map(|file| &file.bytes) != self.changes[*index].replacement.as_ref()
+            {
+                return Err(ActivationError::Conflict);
+            }
+        }
+        FileTransactions::open(seiri, claude)?
+            .apply_named(self.id, self.changes)
+            .map_err(Into::into)
+    }
+}
+
+pub fn undo(
+    seiri: &Path,
+    claude: &Path,
+    id: &str,
+    acknowledged: bool,
+) -> Result<TransactionRecord, ActivationError> {
+    acknowledge(acknowledged)?;
+    let transactions = FileTransactions::open(seiri, claude)?;
+    let bytes = transactions.read(&TargetFile::ActivationState)?;
+    let state = parse_state(bytes.as_deref())?.ok_or(ActivationError::Conflict)?;
+    if state.transaction != id {
+        return Err(ActivationError::Conflict);
+    }
+    transactions.undo(id).map_err(Into::into)
+}
+pub fn recover(seiri: &Path, claude: &Path, acknowledged: bool) -> Result<(), ActivationError> {
+    acknowledge(acknowledged)?;
+    FileTransactions::open(seiri, claude)?
+        .recover()
+        .map(|_| ())
+        .map_err(Into::into)
+}
+fn acknowledge(value: bool) -> Result<(), ActivationError> {
+    if value {
+        Ok(())
+    } else {
+        Err(ActivationError::Acknowledge)
+    }
+}
+
+fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationError> {
+    bytes
+        .map(|bytes| {
+            let state: ManagedState =
+                serde_json::from_slice(bytes).map_err(|_| ActivationError::Unavailable)?;
+            if state.version != 1
+                || validate_name(&state.profile).is_err()
+                || !file_transactions::valid_id(&state.transaction)
+                || state.files.len() > 4095
+            {
+                return Err(ActivationError::Unavailable);
+            }
+            let mut checks = Vec::new();
+            for file in &state.files {
+                if file.target == TargetFile::ActivationState
+                    || file.index >= 4096
+                    || file.baseline.index >= 4096
+                    || !file_transactions::valid_id(&file.baseline.record)
+                {
+                    return Err(ActivationError::Unavailable);
+                }
+                checks.push(FileChange {
+                    target: file.target.clone(),
+                    expected: None,
+                    replacement: None,
+                });
+            }
+            file_transactions::validate_changes(&checks)?;
+            Ok(state)
+        })
+        .transpose()
+}
+
+fn desired_files(
+    document: &ProfileDocument,
+    seiri: &Path,
+) -> Result<DesiredFiles, ActivationError> {
+    let profile = document.summary();
+    let (settings, tools) = document.has_activation_overlays();
+    if profile.scope != Scope::Global
+        || profile.targets != [AgentId::Claude]
+        || !profile.mcp.is_empty()
+        || settings
+        || tools
+    {
+        return Err(ActivationError::Unsupported);
+    }
+    if profile.skills.len()
+        + profile.agents.len()
+        + profile.commands.len()
+        + usize::from(profile.instructions.is_some())
+        > 512
+    {
+        return Err(ActivationError::Limit);
+    }
+    let root = safe_fs::open_root(&seiri.join("library"));
+    let mut budget = Budget::default();
+    let mut desired = BTreeMap::new();
+    for (kind, names, folder) in [
+        (Kind::Skill, &profile.skills, "skills"),
+        (Kind::Agent, &profile.agents, "agents"),
+        (Kind::Command, &profile.commands, "commands"),
+    ] {
+        for name in names {
+            let source = if kind == Kind::Skill {
+                format!("{folder}/{name}")
+            } else {
+                format!("{folder}/{name}.md")
+            };
+            let files = activation::snapshot(&root, Path::new(&source), kind, &mut budget)
+                .map_err(|_| ActivationError::Unavailable)?;
+            for (path, bytes) in &files {
+                if bytes.is_none()
+                    && !files
+                        .iter()
+                        .any(|(file, bytes)| bytes.is_some() && file.starts_with(path))
+                {
+                    return Err(ActivationError::Unsupported);
+                }
+            }
+            for (path, bytes) in files {
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                let target = match kind {
+                    Kind::Skill => TargetFile::Skill {
+                        name: name.clone(),
+                        components: path
+                            .iter()
+                            .map(|part| {
+                                part.to_str()
+                                    .ok_or(ActivationError::Unsupported)
+                                    .map(str::to_owned)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    },
+                    Kind::Agent => TargetFile::Agent { name: name.clone() },
+                    _ => TargetFile::Command { name: name.clone() },
+                };
+                insert(&mut desired, target, bytes)?;
+            }
+        }
+    }
+    if let Some(name) = &profile.instructions {
+        let files = activation::snapshot(
+            &root,
+            &Path::new("instructions").join(format!("{name}.md")),
+            Kind::Instructions,
+            &mut budget,
+        )
+        .map_err(|_| ActivationError::Unavailable)?;
+        if activation::has_sections(&files) {
+            return Err(ActivationError::Unsupported);
+        }
+        insert(
+            &mut desired,
+            TargetFile::Instructions,
+            files
+                .into_iter()
+                .next()
+                .and_then(|(_, bytes)| bytes)
+                .ok_or(ActivationError::Unavailable)?,
+        )?;
+    }
+    Ok(desired)
+}
+fn insert(
+    desired: &mut DesiredFiles,
+    target: TargetFile,
+    bytes: Vec<u8>,
+) -> Result<(), ActivationError> {
+    let key = key(&target).map_err(|_| ActivationError::Unsupported)?;
+    if desired.insert(key, Desired { target, bytes }).is_some() || desired.len() > 4095 {
+        return Err(ActivationError::Limit);
+    }
+    Ok(())
+}
+fn key(target: &TargetFile) -> Result<String, ActivationError> {
+    Ok(target
+        .path()?
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+fn has_instruction_sections(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains("<!-- seiri:agent=")
+}
+fn charge(reads: &mut usize, bytes: usize) -> Result<(), ActivationError> {
+    *reads = reads.checked_add(bytes).ok_or(ActivationError::Limit)?;
+    if *reads > MAX_READS {
+        Err(ActivationError::Limit)
+    } else {
+        Ok(())
+    }
+}
+
+struct Archives<'a> {
+    store: &'a FileTransactions,
+    records: BTreeMap<String, TransactionArchive>,
+    reads: &'a mut usize,
+}
+impl Archives<'_> {
+    fn get(&mut self, id: &str) -> Result<&TransactionArchive, ActivationError> {
+        if !self.records.contains_key(id) {
+            if self.records.len() >= MAX_ARCHIVES {
+                return Err(ActivationError::Limit);
+            }
+            let archive = self.store.committed_archive(id)?;
+            charge(self.reads, archive.manifest_bytes)?;
+            self.records.insert(id.into(), archive);
+        }
+        self.records.get(id).ok_or(ActivationError::Unavailable)
+    }
+    fn side(
+        &mut self,
+        id: &str,
+        index: usize,
+        before: bool,
+        target: &TargetFile,
+    ) -> Result<Option<Vec<u8>>, ActivationError> {
+        let bytes = self.get(id)?.side(index, before, target)?;
+        charge(self.reads, bytes.as_ref().map_or(0, Vec::len))?;
+        Ok(bytes)
+    }
+    fn state(&mut self, id: &str) -> Result<Option<Vec<u8>>, ActivationError> {
+        let bytes = self.get(id)?.state_after()?;
+        charge(self.reads, bytes.as_ref().map_or(0, Vec::len))?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    fn draft() -> Draft {
+        Draft {
+            view: ActivationView {
+                active_profile: None,
+                undo_transaction: None,
+                recovery_required: false,
+                blockers: vec![],
+                changes: vec![],
+                managed_files: 0,
+            },
+            plan: Some(PreparedActivation {
+                profile: "test".into(),
+                profile_source: String::new(),
+                id: unique_id(),
+                changes: vec![],
+                sources: BTreeMap::new(),
+            }),
+        }
+    }
+    #[test]
+    fn tokens_are_random_single_use_and_refresh_replaces_the_old_plan() {
+        let mut cache = PlanCache::default();
+        let first = cache.replace(draft()).unwrap().token.unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(cache.take(&first).is_ok());
+        assert_eq!(cache.take(&first).err(), Some(ActivationError::Expired));
+        let old = cache.replace(draft()).unwrap().token.unwrap();
+        let new = cache.replace(draft()).unwrap().token.unwrap();
+        assert_ne!(old, new);
+        assert_eq!(cache.take(&old).err(), Some(ActivationError::Expired));
+        assert_eq!(cache.take(&new).err(), Some(ActivationError::Expired));
+    }
+    #[test]
+    fn expired_or_invalidated_plans_cannot_be_used() {
+        let mut cache = PlanCache::default();
+        let token = cache.replace(draft()).unwrap().token.unwrap();
+        assert_eq!(
+            cache
+                .take_at(
+                    &token,
+                    std::time::Instant::now() + std::time::Duration::from_secs(301)
+                )
+                .err(),
+            Some(ActivationError::Expired)
+        );
+        let token = cache.replace(draft()).unwrap().token.unwrap();
+        cache.invalidate();
+        assert_eq!(cache.take(&token).err(), Some(ActivationError::Expired));
+    }
+}

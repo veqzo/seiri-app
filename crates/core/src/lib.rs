@@ -1,6 +1,7 @@
 //! Domain core for Seiri. No model calls or automatic access to agent homes.
 
 pub mod activation;
+pub mod activation_apply;
 pub mod adapters;
 pub mod file_transactions;
 pub mod library;

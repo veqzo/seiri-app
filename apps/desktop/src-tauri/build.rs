@@ -12,6 +12,9 @@ fn main() {
             "import_claude_library",
             "import_claude_mcp",
             "preview_profile_activation",
+            "apply_profile_activation",
+            "undo_profile_activation",
+            "recover_profile_activation",
         ]),
     ))
     .expect("failed to build Tauri permissions");

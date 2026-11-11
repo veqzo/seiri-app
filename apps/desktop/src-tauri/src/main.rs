@@ -3,6 +3,9 @@
     windows_subsystem = "windows"
 )]
 
+mod activation;
+#[cfg(feature = "activation-smoke")]
+mod activation_smoke;
 mod library;
 mod profiles;
 #[cfg(feature = "startup-bench")]
@@ -20,9 +23,14 @@ fn main() {
 
     builder
         .setup(|app| {
+            app.manage(activation::ActivationState::default());
             app.manage(profiles::ProfileState::new(
-                app.path().home_dir()?.join(".seiri"),
+                activation::home(app.handle())?.join(".seiri"),
             ));
+            #[cfg(feature = "activation-smoke")]
+            app.get_webview_window("main")
+                .ok_or("Missing smoke window")?
+                .set_title("Seiri · Activation test")?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -32,7 +40,10 @@ fn main() {
             profiles::duplicate_profile,
             profiles::load_profile_references,
             profiles::save_profile_references,
-            profiles::preview_profile_activation,
+            activation::preview_profile_activation,
+            activation::apply_profile_activation,
+            activation::undo_profile_activation,
+            activation::recover_profile_activation,
             library::list_library,
             library::preview_library_item,
             library::import_claude_library,

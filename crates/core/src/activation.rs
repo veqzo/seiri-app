@@ -195,9 +195,9 @@ fn push_row(preview: &mut Preview, row: PreviewRow) -> Result<(), PreviewError> 
 }
 
 #[derive(Default)]
-struct Budget {
-    bytes: usize,
-    entries: usize,
+pub(crate) struct Budget {
+    pub(crate) bytes: usize,
+    pub(crate) entries: usize,
 }
 impl Budget {
     fn check(&self) -> Result<(), LibraryError> {
@@ -261,7 +261,7 @@ fn compare(
     Ok(row)
 }
 
-fn has_sections(files: &[StagedEntry]) -> bool {
+pub(crate) fn has_sections(files: &[StagedEntry]) -> bool {
     files.iter().any(|(_, bytes)| {
         bytes
             .as_ref()
@@ -269,7 +269,7 @@ fn has_sections(files: &[StagedEntry]) -> bool {
     })
 }
 
-fn snapshot(
+pub(crate) fn snapshot(
     root: &io::Result<Dir>,
     path: &Path,
     kind: Kind,

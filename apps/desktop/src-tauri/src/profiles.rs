@@ -100,24 +100,6 @@ impl From<References> for ProfileReferences {
 }
 
 #[tauri::command]
-pub async fn preview_profile_activation(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, ProfileState>,
-    name: String,
-) -> Result<seiri_core::activation::Preview, String> {
-    use tauri::Manager;
-    let home = app
-        .path()
-        .home_dir()
-        .map_err(|_| "The home folder is unavailable. Restart Seiri.".to_string())?;
-    run(&state, move |store| {
-        seiri_core::activation::preview(store, &home.join(".seiri"), &home.join(".claude"), &name)
-            .map_err(|error| error.to_string())
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn load_profile_references(
     state: tauri::State<'_, ProfileState>,
     name: String,

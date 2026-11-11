@@ -342,8 +342,8 @@ export function Profiles({
               </div>
             </dl>
             <p className="profile-notice">
-              Edit contents to select library items, then preview their target
-              files. Profile activation is not available yet.
+              Edit contents to select library items. Preview activation to review
+              and apply supported file profiles.
             </p>
           </div>
         ) : (

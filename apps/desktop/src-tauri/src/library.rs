@@ -1,7 +1,6 @@
 use crate::profiles::{run, ProfileState};
 use seiri_core::library::Kind;
 use serde::Serialize;
-use tauri::Manager;
 
 #[derive(Serialize)]
 pub struct ItemSummary {
@@ -70,11 +69,7 @@ pub async fn import_claude_library(
     app: tauri::AppHandle,
     state: tauri::State<'_, ProfileState>,
 ) -> Result<Report, String> {
-    let source = app
-        .path()
-        .home_dir()
-        .map_err(|_| "The home directory is unavailable.".to_string())?
-        .join(".claude");
+    let source = crate::activation::home(&app)?.join(".claude");
     run(&state, move |store| {
         store
             .library()
@@ -96,16 +91,21 @@ pub async fn import_claude_mcp(
     app: tauri::AppHandle,
     state: tauri::State<'_, ProfileState>,
 ) -> Result<seiri_core::mcp::ImportReport, String> {
-    let home = app
-        .path()
-        .home_dir()
-        .map_err(|_| "The home directory is unavailable.".to_string())?;
-    run(&state, move |store| {
-        store
-            .library()
-            .mcp()
-            .import_claude(&home, &mut seiri_core::mcp::NativeSecretStore)
-            .map_err(|error| error.to_string())
-    })
-    .await
+    #[cfg(feature = "activation-smoke")]
+    {
+        let _ = (app, state);
+        Err("MCP and OS-keyring import are disabled in activation smoke builds.".into())
+    }
+    #[cfg(not(feature = "activation-smoke"))]
+    {
+        let home = crate::activation::home(&app)?;
+        run(&state, move |store| {
+            store
+                .library()
+                .mcp()
+                .import_claude(&home, &mut seiri_core::mcp::NativeSecretStore)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
 }

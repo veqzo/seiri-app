@@ -571,3 +571,57 @@ fn linked_target_and_lock_files_are_rejected() {
         .apply(vec![f.change("new", None, Some(b"new"))])
         .is_err());
 }
+
+#[test]
+fn agent_files_and_fixed_seiri_state_recover_together() {
+    let f = Fixture::new();
+    f.file("claude/activation-state.json", "foreign file must remain");
+    let changes = vec![
+        f.change("first", None, Some(b"new")),
+        FileChange {
+            target: TargetFile::ActivationState,
+            expected: None,
+            replacement: Some(b"synthetic state".to_vec()),
+        },
+        f.change("last", None, Some(b"last")),
+    ];
+    assert!(catch_unwind(AssertUnwindSafe(|| f.store().apply_with(
+        changes,
+        |index| {
+            if index == 2 {
+                panic!("interrupt after ownership state write");
+            }
+            Ok(())
+        }
+    )))
+    .is_err());
+    assert_eq!(f.bytes("seiri/activation-state.json"), b"synthetic state");
+    f.store().recover().unwrap();
+    assert!(!f.0.join("seiri/activation-state.json").exists());
+    assert!(!f.0.join("claude/commands/first.md").exists());
+    assert_eq!(
+        f.bytes("claude/activation-state.json"),
+        b"foreign file must remain"
+    );
+}
+
+#[test]
+fn legacy_v1_file_records_remain_readable_but_cannot_target_internal_state() {
+    let f = Fixture::new();
+    let record = f
+        .store()
+        .apply(vec![f.change("first", None, Some(b"new"))])
+        .unwrap();
+    let path = f.record_path(&record.id).join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["version"] = serde_json::json!(1);
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    f.store().undo(&record.id).unwrap();
+    manifest["entries"][0]["target"] = serde_json::json!({"kind":"activationState"});
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        f.store().undo(&record.id).err(),
+        Some(TransactionError::Invalid)
+    );
+}

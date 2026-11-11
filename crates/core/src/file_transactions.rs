@@ -17,9 +17,10 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const PENDING: &str = "activation-pending.json";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum TargetFile {
+    ActivationState,
     Instructions,
     Agent {
         name: String,
@@ -33,12 +34,13 @@ pub enum TargetFile {
     },
 }
 impl TargetFile {
-    fn path(&self) -> Result<PathBuf, TransactionError> {
+    pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
         let named = |folder: &str, name: &str| {
             validate_name(name).map_err(|_| TransactionError::Invalid)?;
             Ok(Path::new(folder).join(format!("{name}.md")))
         };
         let path = match self {
+            Self::ActivationState => PathBuf::from("activation-state.json"),
             Self::Instructions => PathBuf::from("CLAUDE.md"),
             Self::Agent { name } => named("agents", name)?,
             Self::Command { name } => named("commands", name)?,
@@ -67,6 +69,7 @@ impl TargetFile {
     }
     fn limit(&self) -> usize {
         match self {
+            Self::ActivationState => MAX_MANIFEST,
             Self::Skill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
@@ -176,26 +179,31 @@ impl FileTransactions {
         before_write: impl FnMut(usize) -> Result<(), TransactionError>,
     ) -> Result<TransactionRecord, TransactionError> {
         let _lock = self.lock()?;
-        self.apply_locked(changes, before_write)
+        self.apply_locked(unique_id(), changes, before_write)
     }
 
     fn apply_locked(
         &self,
-        mut changes: Vec<FileChange>,
+        id: String,
+        changes: Vec<FileChange>,
         mut before_write: impl FnMut(usize) -> Result<(), TransactionError>,
     ) -> Result<TransactionRecord, TransactionError> {
         if self.pending()?.is_some() {
             return Err(TransactionError::RecoveryRequired);
         }
         validate_changes(&changes)?;
-        changes.retain(|change| change.expected != change.replacement);
-        if changes.is_empty() {
+        if changes
+            .iter()
+            .all(|change| change.expected == change.replacement)
+        {
             return Err(TransactionError::NoChanges);
         }
         for change in &changes {
             self.check(change, &change.expected)?;
         }
-        let id = unique_id();
+        if !valid_id(&id) {
+            return Err(TransactionError::Invalid);
+        }
         let backups = child(&self.seiri, "backups", true)?;
         // Exclusive record directory: no operation can overwrite a previous backup.
         backups.create_dir(&id).map_err(unavailable)?;
@@ -205,7 +213,7 @@ impl FileTransactions {
         let before = child(&record, "before", true)?;
         let after = child(&record, "after", true)?;
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             id: id.clone(),
             entries: changes
                 .iter()
@@ -240,7 +248,9 @@ impl FileTransactions {
             for (index, change) in changes.iter().enumerate() {
                 before_write(index)?;
                 self.check(change, &change.expected)?;
-                self.write(&change.target, change.replacement.as_deref())?;
+                if change.expected != change.replacement {
+                    self.write(&change.target, change.replacement.as_deref())?;
+                }
             }
             Ok(())
         })();
@@ -277,6 +287,7 @@ impl FileTransactions {
             return Err(TransactionError::Invalid);
         }
         self.apply_locked(
+            unique_id(),
             changes
                 .into_iter()
                 .map(|change| FileChange {
@@ -336,6 +347,19 @@ impl FileTransactions {
         }
     }
 
+    pub(crate) fn has_pending(&self) -> Result<bool, TransactionError> {
+        self.pending().map(|pending| pending.is_some())
+    }
+
+    pub(crate) fn apply_named(
+        &self,
+        id: String,
+        changes: Vec<FileChange>,
+    ) -> Result<TransactionRecord, TransactionError> {
+        let _lock = self.lock()?;
+        self.apply_locked(id, changes, |_| Ok(()))
+    }
+
     fn lock(&self) -> Result<std::fs::File, TransactionError> {
         let mut options = OpenOptions::new();
         options
@@ -386,8 +410,13 @@ impl FileTransactions {
         }
         Ok(())
     }
-    fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
-        match safe_fs::read(&self.claude, &target.path()?, target.limit()) {
+    pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
+        let root = if *target == TargetFile::ActivationState {
+            &self.seiri
+        } else {
+            &self.claude
+        };
+        match safe_fs::read(root, &target.path()?, target.limit()) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(TransactionError::Invalid),
@@ -395,7 +424,12 @@ impl FileTransactions {
     }
     fn write(&self, target: &TargetFile, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
         let path = target.path()?;
-        let mut parent = self.claude.try_clone().map_err(unavailable)?;
+        let root = if *target == TargetFile::ActivationState {
+            &self.seiri
+        } else {
+            &self.claude
+        };
+        let mut parent = root.try_clone().map_err(unavailable)?;
         for part in path.parent().ok_or(TransactionError::Invalid)?.components() {
             parent = child(
                 &parent,
@@ -437,6 +471,30 @@ impl FileTransactions {
         Ok(())
     }
     fn load(&self, id: &str) -> Result<(Dir, Vec<FileChange>), TransactionError> {
+        let archive = self.archive(id)?;
+        let mut changes = Vec::new();
+        for (index, entry) in archive.manifest.entries.iter().enumerate() {
+            changes.push(FileChange {
+                target: entry.target.clone(),
+                expected: archive.side(index, true, &entry.target)?,
+                replacement: archive.side(index, false, &entry.target)?,
+            });
+        }
+        Ok((archive.record, changes))
+    }
+
+    pub(crate) fn committed_archive(
+        &self,
+        id: &str,
+    ) -> Result<TransactionArchive, TransactionError> {
+        let archive = self.archive(id)?;
+        if !marker(&archive.record, "completed")? || marker(&archive.record, "rolled-back")? {
+            return Err(TransactionError::Invalid);
+        }
+        Ok(archive)
+    }
+
+    fn archive(&self, id: &str) -> Result<TransactionArchive, TransactionError> {
         if !valid_id(id) {
             return Err(TransactionError::Invalid);
         }
@@ -449,7 +507,7 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if manifest.version != 1
+        if !matches!(manifest.version, 1 | 2)
             || manifest.id != id
             || manifest.entries.is_empty()
             || manifest.entries.len() > MAX_FILES
@@ -459,6 +517,9 @@ impl FileTransactions {
         let mut total = 0usize;
         let mut targets = Vec::new();
         for entry in &manifest.entries {
+            if manifest.version == 1 && entry.target == TargetFile::ActivationState {
+                return Err(TransactionError::Invalid);
+            }
             targets.push(entry.target.path()?);
             for len in [entry.before, entry.after].into_iter().flatten() {
                 if len > entry.target.limit() {
@@ -471,35 +532,59 @@ impl FileTransactions {
             }
         }
         validate_paths(&targets)?;
-        let before = child(&record, "before", false)?;
-        let after = child(&record, "after", false)?;
-        let mut changes = Vec::new();
-        for (index, entry) in manifest.entries.into_iter().enumerate() {
-            let read = |dir: &Dir,
-                        length: Option<usize>|
-             -> Result<Option<Vec<u8>>, TransactionError> {
-                length
-                    .map(|length| {
-                        let bytes = safe_fs::read(dir, Path::new(&format!("{index}.bin")), length)
-                            .map_err(unavailable)?;
-                        if bytes.len() != length {
-                            return Err(TransactionError::Invalid);
-                        }
-                        Ok(bytes)
-                    })
-                    .transpose()
-            };
-            changes.push(FileChange {
-                expected: read(&before, entry.before)?,
-                replacement: read(&after, entry.after)?,
-                target: entry.target,
-            });
-        }
-        Ok((record, changes))
+        Ok(TransactionArchive {
+            record,
+            manifest,
+            manifest_bytes: bytes.len(),
+        })
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) struct TransactionArchive {
+    record: Dir,
+    manifest: Manifest,
+    pub(crate) manifest_bytes: usize,
+}
+impl TransactionArchive {
+    pub(crate) fn side(
+        &self,
+        index: usize,
+        before: bool,
+        target: &TargetFile,
+    ) -> Result<Option<Vec<u8>>, TransactionError> {
+        let entry = self
+            .manifest
+            .entries
+            .get(index)
+            .ok_or(TransactionError::Invalid)?;
+        if &entry.target != target {
+            return Err(TransactionError::Invalid);
+        }
+        let length = if before { entry.before } else { entry.after };
+        length
+            .map(|length| {
+                let dir = child(&self.record, if before { "before" } else { "after" }, false)?;
+                let bytes = safe_fs::read(&dir, Path::new(&format!("{index}.bin")), length)
+                    .map_err(unavailable)?;
+                if bytes.len() != length {
+                    return Err(TransactionError::Invalid);
+                }
+                Ok(bytes)
+            })
+            .transpose()
+    }
+    pub(crate) fn state_after(&self) -> Result<Option<Vec<u8>>, TransactionError> {
+        let index = self
+            .manifest
+            .entries
+            .iter()
+            .position(|entry| entry.target == TargetFile::ActivationState)
+            .ok_or(TransactionError::Invalid)?;
+        self.side(index, false, &TargetFile::ActivationState)
+    }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= 80
         && id.split('-').count() == 3
         && id
@@ -513,7 +598,7 @@ fn marker(dir: &Dir, name: &str) -> Result<bool, TransactionError> {
         _ => Err(TransactionError::RecoveryRequired),
     }
 }
-fn validate_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
+pub(crate) fn validate_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
     if changes.len() > MAX_FILES {
         return Err(TransactionError::Limit);
     }

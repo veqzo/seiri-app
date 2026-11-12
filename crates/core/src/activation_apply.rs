@@ -120,6 +120,8 @@ pub struct ActivationView {
     pub blockers: Vec<String>,
     pub changes: Vec<ChangeSummary>,
     pub managed_files: usize,
+    pub running_sessions: usize,
+    pub sessions_unverified: bool,
 }
 #[derive(Serialize)]
 pub struct ChangeSummary {
@@ -174,7 +176,12 @@ pub fn prepare(store: &ProfileStore, seiri: &Path, claude: &Path, name: &str) ->
         blockers: vec![],
         changes: vec![],
         managed_files: 0,
+        running_sessions: 0,
+        sessions_unverified: false,
     };
+    let sessions = crate::session_detect::scan(claude);
+    view.running_sessions = sessions.running;
+    view.sessions_unverified = sessions.unverified;
     let plan = (|| -> Result<PreparedActivation, ActivationError> {
         let transactions = FileTransactions::open(seiri, claude)?;
         view.recovery_required = transactions.has_pending()?;
@@ -585,6 +592,8 @@ mod cache_tests {
                 blockers: vec![],
                 changes: vec![],
                 managed_files: 0,
+                running_sessions: 0,
+                sessions_unverified: false,
             },
             plan: Some(PreparedActivation {
                 profile: "test".into(),

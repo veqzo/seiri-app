@@ -3,7 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { readFileSync } from "node:fs";
 const config = JSON.parse(readFileSync(new URL("../../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 
-async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" = "normal") {
+async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" | "sessions" = "normal") {
   await page.route("**/*", async (route) => {
     if (!route.request().isNavigationRequest()) return route.continue();
     const response = await route.fetch();
@@ -26,7 +26,8 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
           rows: [{ kind: "command", name: "check", target: "~/.claude/commands/check.md", status: active ? "unchanged" : "create", reason: null }],
           activation: { token, activeProfile: active ? "backend" : null, undoTransaction: active ? "123-456-789" : null, recoveryRequired: pending,
             blockers: mode === "blocked" ? ["Activation supports global Claude file profiles only. Remove MCP entries before retrying."] : pending ? ["A pending activation needs recovery before another change can run."] : [],
-            changes: active || pending || mode === "blocked" ? [] : [{ target: "~/.claude/commands/check.md", action: "create" }], managedFiles: 1 } };
+            changes: active || pending || mode === "blocked" ? [] : [{ target: "~/.claude/commands/check.md", action: "create" }], managedFiles: 1,
+            runningSessions: mode === "sessions" ? 2 : 0, sessionsUnverified: false } };
       }
       if (!args.acknowledged) throw new Error("Missing native acknowledgement");
       if (mode === "slow") await new Promise((resolve) => setTimeout(resolve, 500));
@@ -71,6 +72,16 @@ test("requires review and acknowledgement, activates and undoes", async ({ page 
   await expect(page.getByText(/Active file profile: None/)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { mutations: number }).mutations)).toBe(2);
   expect(errors).toEqual([]);
+});
+
+test("warns while Claude Code sessions run", async ({ page }) => {
+  await desktop(page, "sessions");
+  await expect(page.getByRole("alert").filter({ hasText: "2 Claude Code sessions are running" })).toBeVisible();
+});
+
+test("shows no session warning when none run", async ({ page }) => {
+  await desktop(page);
+  await expect(page.getByText("No running Claude Code session found.", { exact: false })).toBeVisible();
 });
 
 test("blocked profiles offer no partial apply", async ({ page }) => {

@@ -23,6 +23,8 @@ interface Preview {
     blockers: string[];
     changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
     managedFiles: number;
+    runningSessions: number;
+    sessionsUnverified: boolean;
   };
 }
 type Operation = "apply" | "undo" | "recover";
@@ -199,8 +201,14 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
             {activation.undoTransaction && !activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("undo", event.currentTarget)}>Undo activation</Button>}
             {activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("recover", event.currentTarget)}>Recover activation</Button>}
           </div>
-          <p className="profile-notice">Stop Claude Code sessions and external editing before applying, undoing or recovering files. Session detection is not available yet.</p>
-        </section> : <p className="profile-notice">Unselected files are outside this comparison. Running sessions are not checked. Activation, backup and undo are not available yet.</p>}
+          <p className="profile-notice" role={activation.runningSessions > 0 || activation.sessionsUnverified ? "alert" : undefined}>
+            {activation.runningSessions > 0
+              ? `${activation.runningSessions} Claude Code ${activation.runningSessions === 1 ? "session is" : "sessions are"} running. Running sessions keep their current files; close them before applying, undoing or recovering files.`
+              : activation.sessionsUnverified
+                ? "Seiri could not verify whether Claude Code sessions are running. Close them and stop external editing before applying, undoing or recovering files."
+                : "No running Claude Code session found. Stop external editing before applying, undoing or recovering files."}
+          </p>
+        </section> : <p className="profile-notice">Unselected files are outside this comparison. Session status appears once a profile can be activated.</p>}
       </>}
       <dialog ref={dialog} className="activation-dialog" aria-labelledby="activation-confirm-title" aria-describedby="activation-confirm-description" onCancel={(event) => {
         event.preventDefault();

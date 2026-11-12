@@ -13,6 +13,7 @@ getrandom = "=0.4.3"
 keyring = { package = "keyring-core", version = "=0.7.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
+sysinfo = { version = "=0.40.3", default-features = false, features = ["system"] }
 toml_edit = "=0.25.19"
 zeroize = "1"
 

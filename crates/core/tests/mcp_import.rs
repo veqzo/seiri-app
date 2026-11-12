@@ -3,7 +3,8 @@
 use seiri_core::{
     library::{Kind, LibraryStore},
     mcp::{
-        McpError, McpLibrary, SecretCleanupError, SecretStore, SecretWriteError, MAX_SECRET_BYTES,
+        McpError, McpLibrary, SecretCleanupError, SecretReadError, SecretReader, SecretStore,
+        SecretWriteError, MAX_SECRET_BYTES,
     },
     profile_store::{ProfileStore, StoreError},
     profiles::ProfileReferences,
@@ -15,6 +16,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+use zeroize::Zeroizing;
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -99,6 +101,179 @@ impl SecretStore for FakeStore {
         self.entries.remove(id);
         Ok(())
     }
+}
+
+impl SecretReader for FakeStore {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, SecretReadError> {
+        self.entries
+            .get(id)
+            .cloned()
+            .map(Zeroizing::new)
+            .ok_or(SecretReadError)
+    }
+}
+
+#[test]
+fn resolves_maximum_source_field_count_with_an_added_canonical_type() {
+    let f = Fixture::new();
+    let mut server = serde_json::Map::new();
+    server.insert("command".into(), json!("fixture"));
+    for index in 0..127 {
+        server.insert(format!("x{index}"), json!(0));
+    }
+    f.source(json!({"mcpServers": {"boundary": server.clone()}}));
+    let mut store = FakeStore::default();
+    assert_eq!(
+        f.mcp()
+            .import_claude(&f.home(), &mut store)
+            .unwrap()
+            .imported,
+        1
+    );
+    server.insert("type".into(), json!("stdio"));
+    let resolved = f.mcp().resolve_claude("boundary", &store).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resolved).unwrap(),
+        Value::Object(server)
+    );
+}
+
+#[test]
+fn resolves_all_transports_and_unknown_options_without_writing_files() {
+    let f = Fixture::new();
+    let original = payloads();
+    f.source(original.clone());
+    let source = fs::read(f.home().join(".claude.json")).unwrap();
+    let mut store = FakeStore::default();
+    assert_eq!(
+        f.mcp()
+            .import_claude(&f.home(), &mut store)
+            .unwrap()
+            .imported,
+        3
+    );
+    for (name, kind) in [("local", "stdio"), ("remote", "http"), ("legacy", "sse")] {
+        let library = fs::read(f.destination(name)).unwrap();
+        let output = f.mcp().resolve_claude(name, &store).unwrap();
+        let actual: Value = serde_json::from_slice(&output).unwrap();
+        let mut expected = original["mcpServers"][name].clone();
+        expected["type"] = json!(kind);
+        assert_eq!(actual, expected);
+        assert_eq!(fs::read(f.destination(name)).unwrap(), library);
+    }
+    assert_eq!(fs::read(f.home().join(".claude.json")).unwrap(), source);
+    assert_eq!(store.writes, 7);
+    assert_eq!(store.deletes, 0);
+}
+
+#[test]
+fn validates_all_references_before_any_secret_read() {
+    struct NeverRead;
+    impl SecretReader for NeverRead {
+        fn read(&self, _: &str) -> Result<Zeroizing<Vec<u8>>, SecretReadError> {
+            panic!("invalid documents must fail before keyring access")
+        }
+    }
+    let f = Fixture::new();
+    f.source(payloads());
+    f.mcp()
+        .import_claude(&f.home(), &mut FakeStore::default())
+        .unwrap();
+    let original: Value =
+        serde_json::from_slice(&fs::read(f.destination("local")).unwrap()).unwrap();
+    for reference in [
+        "vendor/login",
+        "seiri/other/mcp-00000000000000000000000000000000-extra",
+        "seiri/local/mcp-00000000000000000000000000000000-command",
+    ] {
+        let mut document = original.clone();
+        document["extra"]["claude"]["$secret"] = json!(reference);
+        fs::write(
+            f.destination("local"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            f.mcp().resolve_claude("local", &NeverRead),
+            Err(McpError::Invalid)
+        ));
+    }
+}
+
+#[test]
+fn missing_corrupt_and_oversized_records_return_sanitized_errors() {
+    let f = Fixture::new();
+    f.source(payloads());
+    let mut store = FakeStore::default();
+    f.mcp().import_claude(&f.home(), &mut store).unwrap();
+    let command = store
+        .entries
+        .keys()
+        .find(|id| id.ends_with("-command"))
+        .unwrap()
+        .clone();
+    for bytes in [
+        None,
+        Some(b"FAKE_CORRUPT_SECRET".to_vec()),
+        Some(b"123".to_vec()),
+        Some(b"\" \"".to_vec()),
+        Some(vec![b'x'; MAX_SECRET_BYTES + 1]),
+    ] {
+        store.entries.remove(&command);
+        if let Some(bytes) = bytes {
+            store.entries.insert(command.clone(), bytes);
+        }
+        let error = f.mcp().resolve_claude("local", &store).err().unwrap();
+        assert!(!error.to_string().contains("FAKE"));
+        assert!(!error.to_string().contains(&command));
+    }
+}
+
+#[test]
+fn extra_cannot_override_transport_fields_and_corrupt_nested_fields_are_rejected() {
+    let f = Fixture::new();
+    f.source(payloads());
+    let mut store = FakeStore::default();
+    f.mcp().import_claude(&f.home(), &mut store).unwrap();
+    let original = store.entries.clone();
+    for (suffix, corrupt) in [
+        ("extra", r#"{"type":"http"}"#),
+        ("extra", r#"{"command":"override"}"#),
+        ("extra", r#"{"custom":1,"custom":2}"#),
+        ("args", r#"[12]"#),
+        ("env", r#"{"TOKEN":"one","TOKEN":"two"}"#),
+        ("env", r#"{"TOKEN":12}"#),
+    ] {
+        store.entries = original.clone();
+        let id = store
+            .entries
+            .keys()
+            .find(|id| id.ends_with(&format!("-{suffix}")))
+            .unwrap()
+            .clone();
+        store.entries.insert(id, corrupt.as_bytes().to_vec());
+        assert!(matches!(
+            f.mcp().resolve_claude("local", &store),
+            Err(McpError::Invalid)
+        ));
+    }
+    store.entries = original;
+    let id = store
+        .entries
+        .keys()
+        .find(|id| id.ends_with("-url"))
+        .unwrap()
+        .clone();
+    let name = if id.contains("/remote/") {
+        "remote"
+    } else {
+        "legacy"
+    };
+    store.entries.insert(id, br#""file:///fixture""#.to_vec());
+    assert!(matches!(
+        f.mcp().resolve_claude(name, &store),
+        Err(McpError::Invalid)
+    ));
 }
 
 fn payloads() -> Value {

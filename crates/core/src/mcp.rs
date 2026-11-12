@@ -16,6 +16,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const MAX_SECRET_BYTES: usize = 2048;
+pub const MAX_RESOLVED_BYTES: usize = 16 * 1024;
 const MAX_SERVERS: usize = 128;
 const SERVICE: &str = "dev.veqzo.seiri.mcp";
 const FIELDS: &[&str] = &["command", "args", "env", "url", "headers"];
@@ -52,7 +53,32 @@ pub trait SecretStore {
     fn delete(&mut self, id: &str) -> Result<(), SecretCleanupError>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SecretReadError;
+
+/// Read only Seiri-owned records. Implementations must not log IDs or payloads.
+pub trait SecretReader {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, SecretReadError>;
+}
+
 pub struct NativeSecretStore;
+impl SecretReader for NativeSecretStore {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, SecretReadError> {
+        if !valid_id(id) {
+            return Err(SecretReadError);
+        }
+        let bytes = Zeroizing::new(
+            native_entry(id)
+                .map_err(|_| SecretReadError)?
+                .get_secret()
+                .map_err(|_| SecretReadError)?,
+        );
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(SecretReadError);
+        }
+        Ok(bytes)
+    }
+}
 impl SecretStore for NativeSecretStore {
     fn put_new(&mut self, id: &str, bytes: &[u8]) -> Result<(), SecretWriteError> {
         if !valid_id(id) || bytes.len() > MAX_SECRET_BYTES {
@@ -229,6 +255,80 @@ impl McpLibrary {
     pub fn preview(&self, name: &str) -> Result<String, McpError> {
         let summary = self.summary(name)?;
         Ok(format!("MCP server: {name}\nTransport: {}\nConfiguration: protected references only\nPayload values are stored in the OS keyring.\nSelecting this server does not connect or activate it.", summary.transport.as_str()))
+    }
+
+    /// Native-only adapter input. Never expose this result through IPC or previews.
+    pub fn resolve_claude(
+        &self,
+        name: &str,
+        reader: &dyn SecretReader,
+    ) -> Result<Zeroizing<Vec<u8>>, McpError> {
+        validate_name(name).map_err(|_| McpError::Invalid)?;
+        let root = safe_fs::open_root(&self.root.join("library")).map_err(map_io)?;
+        let bytes = Zeroizing::new(
+            safe_fs::read(
+                &root,
+                &Path::new("mcp").join(format!("{name}.json")),
+                256 * 1024,
+            )
+            .map_err(map_io)?,
+        );
+        let document: Document = serde_json::from_slice(&bytes).map_err(|_| McpError::Invalid)?;
+        validate_document(&document, name)?;
+        let mut values = Vec::new();
+        for (field, reference) in [
+            ("command", document.command.as_ref()),
+            ("args", document.args.as_ref()),
+            ("env", document.env.as_ref()),
+            ("url", document.url.as_ref()),
+            ("headers", document.headers.as_ref()),
+            ("extra", document.extra.as_ref().map(|extra| &extra.claude)),
+        ] {
+            if let Some(reference) = reference {
+                let value = reader
+                    .read(&reference.id)
+                    .map_err(|_| McpError::Unavailable)?;
+                if value.len() > MAX_SECRET_BYTES {
+                    return Err(McpError::Limit);
+                }
+                values.push((field, value));
+            }
+        }
+        // Fixed storage prevents plaintext reallocations while rendering.
+        let mut output = Zeroizing::new(vec![0; MAX_RESOLVED_BYTES]);
+        let mut writer = io::Cursor::new(output.as_mut_slice());
+        {
+            let mut serializer = serde_json::Serializer::new(&mut writer);
+            let mut map = serializer
+                .serialize_map(None)
+                .map_err(|_| McpError::Invalid)?;
+            map.serialize_entry("type", document.transport.as_str())
+                .map_err(|_| McpError::Limit)?;
+            for (field, bytes) in &values {
+                if *field == "extra" {
+                    let extra: RawObject<'_> =
+                        serde_json::from_slice(bytes).map_err(|_| McpError::Invalid)?;
+                    for (key, value) in &extra.0 {
+                        if key.as_str() == "type" || FIELDS.contains(&key.as_str()) {
+                            return Err(McpError::Invalid);
+                        }
+                        map.serialize_entry(key.as_str(), value)
+                            .map_err(|_| McpError::Limit)?;
+                    }
+                } else {
+                    let value: &RawValue =
+                        serde_json::from_slice(bytes).map_err(|_| McpError::Invalid)?;
+                    map.serialize_entry(field, value)
+                        .map_err(|_| McpError::Limit)?;
+                }
+            }
+            map.end().map_err(|_| McpError::Limit)?;
+        }
+        let length = writer.position() as usize;
+        output.truncate(length);
+        let raw: &RawValue = serde_json::from_slice(&output).map_err(|_| McpError::Invalid)?;
+        inspect(raw, true)?;
+        Ok(output)
     }
 
     pub fn import_claude(
@@ -412,9 +512,23 @@ fn validate_reference(id: &str, name: &str, field: &str) -> Result<(), McpError>
     Ok(())
 }
 
-fn prepare(name: &str, raw: &RawValue) -> Result<Prepared, McpError> {
-    let mut source: RawObject<'_> =
+struct Inspected<'a> {
+    transport: Transport,
+    source: RawObject<'a>,
+    command: Option<&'a RawValue>,
+    args: Option<&'a RawValue>,
+    env: Option<&'a RawValue>,
+    url: Option<&'a RawValue>,
+    headers: Option<&'a RawValue>,
+}
+
+fn inspect(raw: &RawValue, normalized: bool) -> Result<Inspected<'_>, McpError> {
+    // Resolution inserts a canonical type, including when import had no type.
+    let mut source: RawObject<'_, 129> =
         serde_json::from_str(raw.get()).map_err(|_| McpError::Invalid)?;
+    if source.0.len() > MAX_SERVERS + usize::from(normalized) {
+        return Err(McpError::Invalid);
+    }
     let kind = source.take("type").map(decode_string).transpose()?;
     let transport = match kind.as_ref().map(|value| value.as_str()) {
         None | Some("stdio") => Transport::Stdio,
@@ -469,6 +583,27 @@ fn prepare(name: &str, raw: &RawValue) -> Result<Prepared, McpError> {
             return Err(McpError::Invalid);
         }
     }
+    Ok(Inspected {
+        transport,
+        source: RawObject(source.0),
+        command,
+        args,
+        env,
+        url,
+        headers,
+    })
+}
+
+fn prepare(name: &str, raw: &RawValue) -> Result<Prepared, McpError> {
+    let Inspected {
+        transport,
+        source,
+        command,
+        args,
+        env,
+        url,
+        headers,
+    } = inspect(raw, false)?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| McpError::Unavailable)?;
     let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -549,8 +684,8 @@ fn protected(
 }
 
 /// Borrow values and zeroize owned key buffers; reject ambiguous duplicate keys.
-struct RawObject<'a>(Vec<(Zeroizing<String>, &'a RawValue)>);
-impl<'a> RawObject<'a> {
+struct RawObject<'a, const LIMIT: usize = MAX_SERVERS>(Vec<(Zeroizing<String>, &'a RawValue)>);
+impl<'a, const LIMIT: usize> RawObject<'a, LIMIT> {
     fn take(&mut self, name: &str) -> Option<&'a RawValue> {
         self.0
             .iter()
@@ -558,11 +693,11 @@ impl<'a> RawObject<'a> {
             .map(|index| self.0.remove(index).1)
     }
 }
-impl<'de> Deserialize<'de> for RawObject<'de> {
+impl<'de, const LIMIT: usize> Deserialize<'de> for RawObject<'de, LIMIT> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor;
-        impl<'de> Visitor<'de> for ObjectVisitor {
-            type Value = RawObject<'de>;
+        struct ObjectVisitor<const LIMIT: usize>;
+        impl<'de, const LIMIT: usize> Visitor<'de> for ObjectVisitor<LIMIT> {
+            type Value = RawObject<'de, LIMIT>;
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a bounded JSON object")
             }
@@ -570,7 +705,7 @@ impl<'de> Deserialize<'de> for RawObject<'de> {
                 let mut entries: Vec<(Zeroizing<String>, &'de RawValue)> = Vec::new();
                 while let Some(key) = map.next_key::<String>()? {
                     let key = Zeroizing::new(key);
-                    if entries.len() >= MAX_SERVERS
+                    if entries.len() >= LIMIT
                         || entries
                             .iter()
                             .any(|(previous, _)| previous.as_str() == key.as_str())
@@ -582,10 +717,10 @@ impl<'de> Deserialize<'de> for RawObject<'de> {
                 Ok(RawObject(entries))
             }
         }
-        deserializer.deserialize_map(ObjectVisitor)
+        deserializer.deserialize_map(ObjectVisitor::<LIMIT>)
     }
 }
-impl Serialize for RawObject<'_> {
+impl<const LIMIT: usize> Serialize for RawObject<'_, LIMIT> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in &self.0 {

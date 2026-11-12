@@ -33,7 +33,7 @@ pub(crate) fn home(_app: &tauri::AppHandle) -> Result<std::path::PathBuf, String
     crate::activation_smoke::home()
 }
 
-fn adapter(app: &tauri::AppHandle) -> Result<ClaudeCodeAdapter, String> {
+pub(crate) fn adapter(app: &tauri::AppHandle) -> Result<ClaudeCodeAdapter, String> {
     let home = home(app)?;
     ClaudeCodeAdapter::new(home.join(".seiri"), home.join(".claude"))
         .map_err(|_| "The home folder is unavailable. Restart Seiri.".into())

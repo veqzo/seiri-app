@@ -13,6 +13,7 @@ import { Profiles } from "@/components/profiles";
 import { useProfiles } from "@/lib/profiles";
 import { Library as LibraryPage } from "@/components/library";
 import { useLibrary } from "@/lib/library";
+import { Doctor } from "@/components/doctor";
 import {
   applyTheme,
   readTheme,
@@ -31,7 +32,9 @@ export function App() {
   const [theme, setTheme] = useState<ThemePreference>(readTheme);
   const profiles = useProfiles();
   const library = useLibrary();
-  const [page, setPage] = useState<"profiles" | "library">("profiles");
+  const [page, setPage] = useState<"profiles" | "library" | "doctor">(
+    "profiles",
+  );
   const [editing, setEditing] = useState(false);
 
   useEffect(() => {
@@ -85,13 +88,13 @@ export function App() {
             <span className="nav-count">{library.items.length}</span>
           </button>
           <button
-            className="nav-item"
-            disabled
-            title="Doctor is not available in this build"
+            className={`nav-item${page === "doctor" ? " current" : ""}`}
+            disabled={editing}
+            onClick={() => setPage("doctor")}
+            aria-current={page === "doctor" ? "page" : undefined}
           >
             <Activity aria-hidden="true" />
             <span>Doctor</span>
-            <span className="coming-soon">Soon</span>
           </button>
         </nav>
         <div className="sidebar-profiles">
@@ -149,6 +152,14 @@ export function App() {
           >
             Library
           </Button>
+          <Button
+            variant="ghost"
+            disabled={editing}
+            aria-pressed={page === "doctor"}
+            onClick={() => setPage("doctor")}
+          >
+            Doctor
+          </Button>
         </div>
         {page === "profiles" ? (
           <Profiles
@@ -156,8 +167,10 @@ export function App() {
             library={library}
             onEditingChange={setEditing}
           />
-        ) : (
+        ) : page === "library" ? (
           <LibraryPage model={library} />
+        ) : (
+          <Doctor />
         )}
         <footer className="page-footer">
           <span>Appearance</span>

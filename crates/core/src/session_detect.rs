@@ -163,4 +163,16 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Opt-in: run inside a live Claude Code session with
+    /// `cargo test -p seiri-core --lib real_registry -- --ignored`.
+    #[test]
+    #[ignore = "needs a running Claude Code session on this machine"]
+    fn real_registry_reports_running_session() {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .expect("home variable");
+        let result = scan(&std::path::Path::new(&home).join(".claude"));
+        assert!(result.running >= 1, "{result:?}");
+    }
 }

@@ -9,7 +9,7 @@ You run checks in the seiri-app repo (Tauri 2, Rust core in `crates/`, React + T
 
 Checks:
 - `cargo test --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo deny check`.
-- `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm test`.
+- `npm ci` only when `node_modules` is missing, `npm run lint`, `npm test`.
 - Run only the commands that exist in the repo; report a missing one instead of creating it.
 
 Rules:

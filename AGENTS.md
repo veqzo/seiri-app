@@ -1,6 +1,8 @@
 # seiri-app
 
-Desktop app of Seiri: Tauri 2, Rust core, React + TypeScript, Tailwind, shadcn/ui, xterm.js, CodeMirror 6, SQLite/FTS5. Status: pre-alpha, no code yet.
+Desktop app of Seiri: Tauri 2, Rust core, React + TypeScript, Tailwind, shadcn/ui, xterm.js, CodeMirror 6, SQLite/FTS5. Status: pre-alpha, P1 in progress.
+
+The session budget in ../AGENTS.md applies here.
 
 ## Specs
 
@@ -29,5 +31,7 @@ Specs live in the meta repo one folder up (`../`). Read only what the task needs
 - Adapters keep unknown fields and write atomically after a backup.
 - Crypto only with the crates named in ../CRYPTO.md. No own crypto.
 - Change the spec in the meta repo before or with the code.
-- Checks: `cargo test`, `cargo clippy -- -D warnings`, `cargo deny check`, `pnpm lint`, `pnpm test`.
+- Package manager is npm (`package-lock.json`); scripts are in `package.json`.
+- Checks while editing: `cargo test -p <crate> <module>` and `npx playwright test tests/e2e/<spec>` for the changed part.
+- Checks before a commit, once: `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace --locked`, `cargo deny check`, `npm run lint`, `npm test`, `npm run test:e2e`.
 - Agents: `seiri-explorer`, `seiri-test-runner`, `seiri-implementer`, `seiri-reviewer`. Claude Code reads them from `.claude/agents/` (source of truth), Codex from `.codex/agents/` (generated with `python ../scripts/sync_agents_to_codex.py .`). Crypto, auth and adapter writes stay in the main session.

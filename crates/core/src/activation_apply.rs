@@ -25,8 +25,13 @@ pub enum SkillMode {
     Copy,
     Link,
 }
-/// Copy until a manual check confirms that Claude Code loads a linked skill.
-pub const DEFAULT_SKILL_MODE: SkillMode = SkillMode::Copy;
+/// Link on Windows, where Claude Code loads a junctioned skill (checked
+/// 2026-11-12). Copy on Unix until the symlink check passes.
+pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(windows) {
+    SkillMode::Link
+} else {
+    SkillMode::Copy
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationError {

@@ -1,0 +1,46 @@
+{
+  "protocol": "seiri-token-v1",
+  "measured_at": "2026-11-12T17:26:51.274Z",
+  "agent": "claude-code",
+  "agent_version": "2.1.322 (Claude Code)",
+  "variants": {
+    "lean": {
+      "categories": {
+        "system prompt": 1900,
+        "system tools": 9500,
+        "system tools (deferred)": 13300,
+        "memory files": 16,
+        "skills": 2100,
+        "free space": 153400,
+        "autocompact buffer": 33000
+      },
+      "items": {
+        "memory": 16,
+        "skills": 20,
+        "agents": 0,
+        "total": 36
+      },
+      "profile_tokens": 36
+    },
+    "all-on": {
+      "categories": {
+        "system prompt": 1900,
+        "system tools": 9500,
+        "system tools (deferred)": 13300,
+        "custom agents": 27,
+        "memory files": 85,
+        "skills": 2100,
+        "free space": 153300,
+        "autocompact buffer": 33000
+      },
+      "items": {
+        "memory": 85,
+        "skills": 50,
+        "agents": 27,
+        "total": 162
+      },
+      "profile_tokens": 162
+    }
+  },
+  "lean_below_all_on": true
+}

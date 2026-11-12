@@ -4,7 +4,8 @@
 - The Windows startup runner measures ten new processes with fresh WebView2 profiles.
 - Measurement instrumentation is enabled only in a separate release artifact.
 - The JSON report records the first sample, all other samples, median and artifact hashes.
-- Other client and token benchmarks remain governed by their specifications.
+- `npm run bench:token` measures the startup-context tokens of fixture profiles (Claude Code only).
+- Other client benchmarks remain governed by their specifications.
 
 ## Startup measurement
 
@@ -34,6 +35,20 @@ A run needs exactly ten valid samples and a median below the PC-1 limit. A missi
 The [startup protocol and recorded progress](https://github.com/veqzo/seiri/blob/main/docs/p0-startup-benchmark.md) define the gate. That document is guidance, not a build dependency. Windows evidence cannot complete the cross-platform P0 requirement.
 
 The corrected Windows run on 2026-11-10 passed the local gate with ten valid fresh-profile samples. Its [full JSON report](results/startup-windows.json) records the exact first sample, median, individual values and binary/lockfile hashes. OS caches were not purged. The report is Windows evidence only.
+
+## Startup-context token benchmark
+
+```sh
+npm run bench:token
+```
+
+The runner places the synthetic fixtures in `bench/fixtures/token/` (`lean`, `all-on`) into an isolated config folder (`.tools/token-bench/config`, set as `CLAUDE_CONFIG_DIR`) and runs `claude -p /context` in an empty project folder. It sums the profile-owned items (user memory files, user skills, custom agents) from the per-item tables and writes `bench/results/token-<date>.json`. The fixed agent base and built-in skills are reported but not counted.
+
+- `/context` runs locally in the isolated folder and needed no login on 2026-11-12. The runner never reads or copies credential files.
+- The project folder must not sit under the home directory: Claude loads the `CLAUDE.md` and `.claude/` rules of every parent folder. The runner uses the drive root when the temp folder is under home, and fails the run when any memory file comes from outside the bench folders.
+- The `/context` layout is verified for Claude Code 2.1.322 only. The parser fails closed on other layouts.
+
+Not covered yet: the Seiri-placed versus hand-placed comparison (P1-AC8, needs the activation path or the PTY terminal) and the comparison with the in-app estimate (P1-AC7).
 
 ## Other benchmarks
 

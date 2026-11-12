@@ -51,12 +51,27 @@ export const allowedReaders = new Map([
     "crates/core/src/file_transactions.rs",
     {
       reason:
-        "no-follow open of the fixed ~/.seiri/activation.lock; self.read delegates to safe_fs",
+        "no-follow open of the fixed ~/.seiri/activation.lock; self.read delegates to safe_fs; Self::open opens roots through safe_fs",
       allow: [
         String.raw`\.read\(true\)`,
         String.raw`\.open(_with)?\s*\(`,
+        String.raw`::open\s*\(`,
         PATH_READ,
       ],
+    },
+  ],
+  [
+    "crates/core/src/file_transactions/mcp_config.rs",
+    {
+      reason: "backup_crypto::open decrypts bytes in memory; ~/.claude.json reads use safe_fs",
+      allow: [String.raw`::open\s*\(`],
+    },
+  ],
+  [
+    "crates/core/src/activation_apply/mcp.rs",
+    {
+      reason: "FileTransactions::read uses safe_fs",
+      allow: [PATH_READ],
     },
   ],
   [

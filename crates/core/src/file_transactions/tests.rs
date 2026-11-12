@@ -711,7 +711,7 @@ fn settings_targets_need_manifest_version_4() {
     assert_eq!(f.bytes("claude/settings.json"), b"{\"model\": \"sonnet\"}");
     let manifest = f.record_path(&record.id).join("manifest.json");
     let text = fs::read_to_string(&manifest).unwrap();
-    fs::write(&manifest, text.replace("\"version\":4", "\"version\":3")).unwrap();
+    fs::write(&manifest, text.replace("\"version\":5", "\"version\":3")).unwrap();
     assert_eq!(
         store.undo(&record.id).err(),
         Some(TransactionError::Invalid)
@@ -733,8 +733,8 @@ fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
     let record = store.apply(vec![link("demo", None, Some(&a))]).unwrap();
     let manifest = f.record_path(&record.id).join("manifest.json");
     let text = fs::read_to_string(&manifest).unwrap();
-    assert!(text.contains("\"version\":4"));
-    fs::write(&manifest, text.replace("\"version\":4", "\"version\":2")).unwrap();
+    assert!(text.contains("\"version\":5"));
+    fs::write(&manifest, text.replace("\"version\":5", "\"version\":2")).unwrap();
     assert_eq!(
         store.undo(&record.id).err(),
         Some(TransactionError::Invalid)

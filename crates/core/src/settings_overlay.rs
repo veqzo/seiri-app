@@ -383,14 +383,14 @@ fn scan(text: &str) -> Result<Doc, OverlayError> {
     Ok(Doc { open, members })
 }
 
-fn skip_space(bytes: &[u8], mut at: usize) -> usize {
+pub(crate) fn skip_space(bytes: &[u8], mut at: usize) -> usize {
     while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         at += 1;
     }
     at
 }
 /// `at` points at an opening quote; returns the index after the closing quote.
-fn end_string(bytes: &[u8], mut at: usize) -> Result<usize, OverlayError> {
+pub(crate) fn end_string(bytes: &[u8], mut at: usize) -> Result<usize, OverlayError> {
     at += 1;
     while let Some(&byte) = bytes.get(at) {
         match byte {
@@ -401,7 +401,7 @@ fn end_string(bytes: &[u8], mut at: usize) -> Result<usize, OverlayError> {
     }
     Err(OverlayError::File)
 }
-fn end_value(bytes: &[u8], at: usize) -> Result<usize, OverlayError> {
+pub(crate) fn end_value(bytes: &[u8], at: usize) -> Result<usize, OverlayError> {
     match bytes.get(at) {
         Some(b'"') => end_string(bytes, at),
         Some(b'{' | b'[') => {

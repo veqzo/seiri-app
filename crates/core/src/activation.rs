@@ -30,7 +30,7 @@ pub enum Reason {
     SourceUnavailable,
     TargetUnavailable,
     InstructionSections,
-    McpWriterPending,
+    McpInPlan,
 }
 
 #[derive(Serialize)]
@@ -182,7 +182,7 @@ pub fn preview(
                     Status::Blocked
                 },
                 reason: Some(if valid {
-                    Reason::McpWriterPending
+                    Reason::McpInPlan
                 } else {
                     Reason::SourceUnavailable
                 }),

@@ -3,11 +3,13 @@
 pub mod activation;
 pub mod activation_apply;
 pub mod adapters;
+pub mod backup_crypto;
 pub mod doctor;
 pub mod file_transactions;
 pub mod first_run;
 pub mod library;
 pub mod mcp;
+mod mcp_overlay;
 pub mod profile_store;
 pub mod profiles;
 mod safe_fs;

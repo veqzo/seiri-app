@@ -11,7 +11,7 @@ interface Preview {
     name: string;
     target: string;
     status: "create" | "unchanged" | "replace" | "blocked" | "deferred";
-    reason: "sourceUnavailable" | "targetUnavailable" | "instructionSections" | "mcpWriterPending" | null;
+    reason: "sourceUnavailable" | "targetUnavailable" | "instructionSections" | "mcpInPlan" | null;
   }[];
   toolRulesDeferred: boolean;
   activation?: {
@@ -22,6 +22,7 @@ interface Preview {
     blockers: string[];
     changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
     settings: SettingRow[];
+    mcp: McpRow[];
     managedFiles: number;
     runningSessions: number;
     sessionsUnverified: boolean;
@@ -34,6 +35,19 @@ interface SettingRow {
   action: "set" | "unchanged" | "restore" | "remove" | "released";
   changedOutside: boolean;
 }
+interface McpRow {
+  name: string;
+  action: "add" | "replace" | "unchanged" | "restore" | "remove" | "released";
+  changedOutside: boolean;
+}
+const mcpActions = {
+  add: "Add",
+  replace: "Replace current entry",
+  unchanged: "Unchanged",
+  restore: "Restore original entry",
+  remove: "Remove (not set before)",
+  released: "Keep current entry",
+};
 function settingChange(row: SettingRow) {
   switch (row.action) {
     case "set": return `${row.current ?? "Not set"} → ${row.next}`;
@@ -50,13 +64,13 @@ const labels = {
   unchanged: "Unchanged",
   replace: "Would replace",
   blocked: "Blocked",
-  deferred: "Not supported yet",
+  deferred: "Compared below",
 };
 const reasons = {
   sourceUnavailable: "Library item is missing, unreadable or unsafe. Check the item and refresh.",
   targetUnavailable: "Target is unreadable or unsafe. Check the target and refresh.",
   instructionSections: "Agent-specific instruction sections need a supported conversion.",
-  mcpWriterPending: "MCP activation is not available yet. Protected values were not accessed.",
+  mcpInPlan: "Values stay in the OS keyring. The activation plan compares this server.",
 };
 function comparisonKey(preview: Preview) {
   return JSON.stringify({ ...preview, activation: preview.activation ? { ...preview.activation, token: null } : undefined });
@@ -205,7 +219,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
         {result.toolRulesDeferred && <p className="profile-notice">MCP tool rules are not compared yet.</p>}
         {activation ? <section className="activation-plan" aria-label="File activation">
           <h3>Claude Code files</h3>
-          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies and settings keys configure new Claude Code sessions. MCP activation remains unavailable.</p>
+          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new Claude Code sessions.</p>
           {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
           {canApply && <>
             <h4>Planned file changes</h4>
@@ -215,6 +229,11 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
               <h4>Claude settings</h4>
               <ul className="activation-file-changes" aria-label="Planned settings changes">{activation.settings.map((row) => <li key={row.key}><span className="activation-target">{row.key}</span><span>{settingChange(row)}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
               <p className="profile-notice">Only these keys in ~/.claude/settings.json change. Other settings remain untouched and are not shown.</p>
+            </>}
+            {activation.mcp.length > 0 && <>
+              <h4>MCP servers</h4>
+              <ul className="activation-file-changes" aria-label="Planned MCP changes">{activation.mcp.map((row) => <li key={row.name}><span className="activation-target">{row.name}</span><span>{mcpActions[row.action]}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
+              <p className="profile-notice">Only these entries in ~/.claude.json · mcpServers change. Values are not shown. Other entries and keys remain untouched.</p>
             </>}
           </>}
           <div className="profile-actions activation-controls">

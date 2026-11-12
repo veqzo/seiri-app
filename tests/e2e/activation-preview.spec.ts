@@ -30,7 +30,7 @@ async function desktop(page: Page, mode: "normal" | "retry" | "empty" | "slow" =
         { kind: "command", name: "same-command", target: "~/.claude/commands/same-command.md", status: "unchanged", reason: null },
         { kind: "instructions", name: "concise", target: "~/.claude/CLAUDE.md", status: "replace", reason: null },
         { kind: "agent", name: '<img src="https://example.invalid/pixel" onerror="window.previewRan=true">', target: "~/.claude/agents/" + "long-name-".repeat(15) + ".md", status: "blocked", reason: "targetUnavailable" },
-        { kind: "mcp", name: "protected-mcp", target: "~/.claude.json · mcpServers", status: "deferred", reason: "mcpWriterPending" },
+        { kind: "mcp", name: "protected-mcp", target: "~/.claude.json · mcpServers", status: "deferred", reason: "mcpInPlan" },
       ] };
     } };
   }, { mode });
@@ -44,7 +44,7 @@ test("compares without mutations, refreshes and restores keyboard focus", async 
   await expect(page.getByText("Would create", { exact: true })).toBeVisible();
   await expect(page.getByText("Would replace", { exact: true })).toBeVisible();
   await expect(page.getByText("Blocked", { exact: true })).toBeVisible();
-  await expect(page.getByText("Not supported yet", { exact: true })).toBeVisible();
+  await expect(page.getByText("Compared below", { exact: true })).toBeVisible();
   await expect(page.getByText("MCP tool rules are not compared yet.")).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: /^Library/ })).toBeDisabled();
   await expect(page.getByRole("button", { name: "New profile", exact: true })).toBeDisabled();

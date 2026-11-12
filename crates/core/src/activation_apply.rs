@@ -1,11 +1,14 @@
 //! File-profile composition. Payloads remain native; state joins the file journal.
 use crate::{
     activation::{self, Budget},
+    backup_crypto::Vault,
     file_transactions::{
         self, FileChange, FileTransactions, TargetFile, TransactionArchive, TransactionError,
         TransactionRecord,
     },
     library::Kind,
+    mcp::NativeSecretStore,
+    mcp_overlay::{Bytes, McpRow},
     profile_store::{unique_id, validate_name, ProfileStore},
     profiles::{AgentId, ProfileDocument, Scope},
     safe_fs,
@@ -15,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
+
+mod mcp;
 
 const MAX_READS: usize = 128 * 1024 * 1024;
 const MAX_ARCHIVES: usize = 32;
@@ -45,12 +51,15 @@ pub enum ActivationError {
     Limit,
     Acknowledge,
     RecoveryRequired,
+    McpUnavailable,
+    McpFile,
+    Keyring,
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Expired => "This activation preview expired or was already used. Refresh the preview before trying again.",
-            Self::Unsupported => "Activation supports global Claude file profiles only. Remove MCP entries, tool rules, unsupported filenames and empty-only skill directories before retrying.",
+            Self::Unsupported => "Activation supports global Claude file profiles only. Remove tool rules, unsupported filenames and empty-only skill directories before retrying.",
             Self::SettingsKey => "Claude settings in a profile may set only model, outputStyle and language (non-empty text up to 128 characters) and alwaysThinkingEnabled (true or false). Remove other settings keys before retrying.",
             Self::SettingsFile => "~/.claude/settings.json cannot be changed safely. It must be a plain file with a strict JSON object, unique top-level keys and at most 256 KiB. Fix the file, then refresh the preview.",
             Self::Unavailable => "Activation data is unavailable or unsafe. Check local files and backups, then refresh the preview.",
@@ -58,6 +67,9 @@ impl std::fmt::Display for ActivationError {
             Self::Limit => "Activation exceeds its file, snapshot or archive limit. Reduce the profile contents before retrying.",
             Self::Acknowledge => "Confirm that Claude Code sessions and external editing have stopped before changing files.",
             Self::RecoveryRequired => "A pending activation needs recovery before another change can run.",
+            Self::McpUnavailable => "An MCP server of the profile cannot be resolved. Check that it exists in the library and that its secrets are in the OS keyring, then refresh the preview.",
+            Self::McpFile => "~/.claude.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
+            Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again.",
         })
     }
 }
@@ -125,6 +137,7 @@ impl From<TransactionError> for ActivationError {
             TransactionError::Conflict => Self::Conflict,
             TransactionError::Limit => Self::Limit,
             TransactionError::RecoveryRequired => Self::RecoveryRequired,
+            TransactionError::Keyring => Self::Keyring,
             _ => Self::Unavailable,
         }
     }
@@ -139,6 +152,7 @@ pub struct ActivationView {
     pub blockers: Vec<String>,
     pub changes: Vec<ChangeSummary>,
     pub settings: Vec<SettingRow>,
+    pub mcp: Vec<McpRow>,
     pub managed_files: usize,
     pub running_sessions: usize,
     pub sessions_unverified: bool,
@@ -171,6 +185,8 @@ struct ManagedState {
     files: Vec<ManagedFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<SettingsOwnership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp: Option<mcp::McpOwnership>,
 }
 
 pub struct Draft {
@@ -184,6 +200,9 @@ pub struct PreparedActivation {
     changes: Vec<FileChange>,
     sources: BTreeMap<String, usize>,
     links: BTreeMap<String, LinkPlan>,
+    /// The resolved MCP values; `apply` resolves again and compares.
+    mcp: BTreeMap<String, Bytes>,
+    vault: Arc<dyn Vault>,
 }
 /// A linked skill: its snapshot id and the files the snapshot holds.
 struct LinkPlan {
@@ -209,6 +228,25 @@ pub fn prepare_with(
     name: &str,
     mode: SkillMode,
 ) -> Draft {
+    prepare_with_vault(
+        store,
+        seiri,
+        claude,
+        name,
+        mode,
+        Arc::new(NativeSecretStore),
+    )
+}
+
+/// `vault` resolves MCP secrets and holds the backup key for `~/.claude.json` sides.
+pub fn prepare_with_vault(
+    store: &ProfileStore,
+    seiri: &Path,
+    claude: &Path,
+    name: &str,
+    mode: SkillMode,
+    vault: Arc<dyn Vault>,
+) -> Draft {
     let mut view = ActivationView {
         active_profile: None,
         undo_transaction: None,
@@ -216,6 +254,7 @@ pub fn prepare_with(
         blockers: vec![],
         changes: vec![],
         settings: vec![],
+        mcp: vec![],
         managed_files: 0,
         running_sessions: 0,
         sessions_unverified: false,
@@ -224,7 +263,7 @@ pub fn prepare_with(
     view.running_sessions = sessions.running;
     view.sessions_unverified = sessions.unverified;
     let plan = (|| -> Result<PreparedActivation, ActivationError> {
-        let transactions = FileTransactions::open(seiri, claude)?;
+        let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
         view.recovery_required = transactions.has_pending()?;
         if view.recovery_required {
             return Err(ActivationError::RecoveryRequired);
@@ -246,8 +285,10 @@ pub fn prepare_with(
         };
         let mut old = BTreeMap::new();
         let mut owned_settings = None;
+        let mut owned_mcp = None;
         if let Some(mut state) = state {
             owned_settings = state.settings.take();
+            owned_mcp = state.mcp.take();
             let archived = archives.state(&state.transaction)?;
             if archived.as_ref() != state_bytes.as_ref() {
                 return Err(ActivationError::Conflict);
@@ -356,13 +397,25 @@ pub fn prepare_with(
             &mut view,
             &mut changes,
         )?;
+        let mcp = mcp::plan(
+            &transactions,
+            vault.as_ref(),
+            seiri,
+            &document.summary().mcp,
+            owned_mcp,
+            &mut archives,
+            &id,
+            &mut view,
+            &mut changes,
+        )?;
         view.managed_files = files.len();
         let state = ManagedState {
-            version: 3,
+            version: 4,
             profile: name.into(),
             transaction: id.clone(),
             files,
             settings,
+            mcp: mcp.ownership,
         };
         let encoded = serde_json::to_vec(&state).map_err(|_| ActivationError::Unavailable)?;
         changes.push(FileChange {
@@ -378,6 +431,8 @@ pub fn prepare_with(
             changes,
             sources,
             links,
+            mcp: mcp.resolved,
+            vault,
         })
     })();
     match plan {
@@ -388,6 +443,7 @@ pub fn prepare_with(
         Err(error) => {
             view.changes.clear();
             view.settings.clear();
+            view.mcp.clear();
             view.blockers.push(error.to_string());
             Draft { view, plan: None }
         }
@@ -424,7 +480,13 @@ impl PreparedActivation {
                 return Err(ActivationError::Conflict);
             }
         }
-        let transactions = FileTransactions::open(seiri, claude)?;
+        let names: Vec<String> = self.mcp.keys().cloned().collect();
+        if document.summary().mcp.iter().collect::<BTreeSet<_>>() != names.iter().collect()
+            || mcp::resolve(seiri, &names, self.vault.as_ref())? != self.mcp
+        {
+            return Err(ActivationError::Conflict);
+        }
+        let transactions = FileTransactions::open_with_keys(seiri, claude, self.vault.clone())?;
         for (name, link) in &self.links {
             if link.new {
                 transactions.write_snapshot(&self.id, name, &link.files)?;
@@ -444,8 +506,17 @@ pub fn undo(
     id: &str,
     acknowledged: bool,
 ) -> Result<TransactionRecord, ActivationError> {
+    undo_with_vault(seiri, claude, id, acknowledged, Arc::new(NativeSecretStore))
+}
+pub fn undo_with_vault(
+    seiri: &Path,
+    claude: &Path,
+    id: &str,
+    acknowledged: bool,
+    vault: Arc<dyn Vault>,
+) -> Result<TransactionRecord, ActivationError> {
     acknowledge(acknowledged)?;
-    let transactions = FileTransactions::open(seiri, claude)?;
+    let transactions = FileTransactions::open_with_keys(seiri, claude, vault)?;
     let bytes = transactions.read(&TargetFile::ActivationState)?;
     let state = parse_state(bytes.as_deref())?.ok_or(ActivationError::Conflict)?;
     if state.transaction != id {
@@ -454,8 +525,16 @@ pub fn undo(
     transactions.undo(id).map_err(Into::into)
 }
 pub fn recover(seiri: &Path, claude: &Path, acknowledged: bool) -> Result<(), ActivationError> {
+    recover_with_vault(seiri, claude, acknowledged, Arc::new(NativeSecretStore))
+}
+pub fn recover_with_vault(
+    seiri: &Path,
+    claude: &Path,
+    acknowledged: bool,
+    vault: Arc<dyn Vault>,
+) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
-    FileTransactions::open(seiri, claude)?
+    FileTransactions::open_with_keys(seiri, claude, vault)?
         .recover()
         .map(|_| ())
         .map_err(Into::into)
@@ -513,11 +592,15 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
         .map(|bytes| {
             let state: ManagedState =
                 serde_json::from_slice(bytes).map_err(|_| ActivationError::Unavailable)?;
-            if !matches!(state.version, 1..=3)
+            if !matches!(state.version, 1..=4)
                 || state
                     .settings
                     .as_ref()
                     .is_some_and(|owned| state.version < 3 || !owned.valid())
+                || state
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|owned| state.version < 4 || !owned.valid())
                 || validate_name(&state.profile).is_err()
                 || !file_transactions::valid_id(&state.transaction)
                 || state.files.len() > 4095
@@ -528,7 +611,7 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
             for file in &state.files {
                 if matches!(
                     file.target,
-                    TargetFile::ActivationState | TargetFile::Settings
+                    TargetFile::ActivationState | TargetFile::Settings | TargetFile::McpConfig
                 ) || (state.version == 1 && matches!(file.target, TargetFile::SkillLink { .. }))
                     || file.index >= 4096
                     || file.baseline.index >= 4096
@@ -555,7 +638,6 @@ fn desired_files(
     let profile = document.summary();
     if profile.scope != Scope::Global
         || profile.targets != [AgentId::Claude]
-        || !profile.mcp.is_empty()
         || document.has_tool_rules()
     {
         return Err(ActivationError::Unsupported);
@@ -862,6 +944,7 @@ mod cache_tests {
                 blockers: vec![],
                 changes: vec![],
                 settings: vec![],
+                mcp: vec![],
                 managed_files: 0,
                 running_sessions: 0,
                 sessions_unverified: false,
@@ -873,6 +956,8 @@ mod cache_tests {
                 changes: vec![],
                 sources: BTreeMap::new(),
                 links: BTreeMap::new(),
+                mcp: BTreeMap::new(),
+                vault: Arc::new(NativeSecretStore),
             }),
         }
     }

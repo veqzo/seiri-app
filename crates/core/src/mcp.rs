@@ -122,6 +122,37 @@ impl SecretStore for NativeSecretStore {
     }
 }
 
+/// Fixed keyring id of the backup key. It is outside the `seiri/<name>/mcp-` record space.
+const BACKUP_KEY: &str = "seiri-backup-key-v1";
+impl crate::backup_crypto::BackupKeys for NativeSecretStore {
+    fn backup_key(
+        &self,
+        create: bool,
+    ) -> Result<Zeroizing<[u8; 32]>, crate::backup_crypto::BackupKeyError> {
+        use crate::backup_crypto::BackupKeyError;
+        let entry = native_entry(BACKUP_KEY).map_err(|_| BackupKeyError)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        match entry.get_secret() {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                if bytes.len() != key.len() {
+                    return Err(BackupKeyError);
+                }
+                key.copy_from_slice(&bytes);
+            }
+            // Callers hold the transaction lock, so two creations cannot race.
+            Err(keyring::Error::NoEntry) if create => {
+                getrandom::fill(key.as_mut_slice()).map_err(|_| BackupKeyError)?;
+                entry
+                    .set_secret(key.as_slice())
+                    .map_err(|_| BackupKeyError)?;
+            }
+            Err(_) => return Err(BackupKeyError),
+        }
+        Ok(key)
+    }
+}
+
 // Bypass the process-global default builder: production cannot select a mock store.
 fn native_entry(id: &str) -> Result<keyring::Entry, ()> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]

@@ -1,5 +1,7 @@
-//! Recoverable file-only transactions. No IPC, MCP config, keyring or process access.
+//! Recoverable file-only transactions. No IPC or process access. The only keyring
+//! use is the backup key for encrypted `~/.claude.json` sides (ADR 0026).
 use crate::{
+    backup_crypto::Vault,
     profile_store::{unique_id, validate_name},
     safe_fs,
     skill_link::{self, LinkState},
@@ -11,7 +13,9 @@ use std::{
     collections::BTreeSet,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+use zeroize::Zeroizing;
 
 const MAX_FILES: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -39,6 +43,9 @@ pub enum TargetFile {
     },
     /// `settings.json`; only allowlisted top-level keys change (ADR 0025).
     Settings,
+    /// `~/.claude.json` next to the Claude root; only `mcpServers` members change.
+    /// Both backup sides are encrypted (ADR 0026).
+    McpConfig,
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -47,6 +54,7 @@ impl TargetFile {
             Ok(Path::new(folder).join(format!("{name}.md")))
         };
         let path = match self {
+            Self::McpConfig => return Ok(PathBuf::from(".claude.json")),
             Self::ActivationState => PathBuf::from("activation-state.json"),
             Self::Instructions => PathBuf::from("CLAUDE.md"),
             Self::Settings => PathBuf::from("settings.json"),
@@ -83,6 +91,7 @@ impl TargetFile {
         match self {
             Self::ActivationState => MAX_MANIFEST,
             Self::SkillLink { .. } => 80,
+            Self::McpConfig => 1024 * 1024,
             Self::Skill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
@@ -107,10 +116,18 @@ fn portable(name: &str) -> bool {
 }
 
 /// Caller-owned bytes. Intentionally no Debug or serialization of content.
+/// Both sides are zeroized on drop, because `mcpConfig` sides hold MCP secrets.
 pub struct FileChange {
     pub target: TargetFile,
     pub expected: Option<Vec<u8>>,
     pub replacement: Option<Vec<u8>>,
+}
+impl Drop for FileChange {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.expected.zeroize();
+        self.replacement.zeroize();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +138,8 @@ pub enum TransactionError {
     Unavailable,
     RecoveryRequired,
     NoChanges,
+    /// The backup key is missing or the OS keyring is locked or unavailable.
+    Keyring,
 }
 impl std::fmt::Display for TransactionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -131,6 +150,7 @@ impl std::fmt::Display for TransactionError {
             Self::Unavailable => "The file transaction is unavailable. Check local permissions and free space.",
             Self::RecoveryRequired => "A pending file transaction needs recovery. Keep its local backup and resolve recovery before retrying.",
             Self::NoChanges => "The file transaction has no changes to apply.",
+            Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again.",
         })
     }
 }
@@ -176,6 +196,9 @@ pub struct FileTransactions {
     /// Absolute paths for the link API, which has no directory-handle variant.
     active: PathBuf,
     skills: PathBuf,
+    /// The parent of the Claude root, which holds `.claude.json`.
+    home: Option<Dir>,
+    keys: Option<Arc<dyn Vault>>,
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
@@ -184,6 +207,22 @@ impl FileTransactions {
             claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
             active: plain(seiri_root).join("active"),
             skills: claude_root.join("skills"),
+            home: None,
+            keys: None,
+        })
+    }
+
+    /// Also admits `mcpConfig`, whose backup sides use the key from `keys`.
+    pub fn open_with_keys(
+        seiri_root: &Path,
+        claude_root: &Path,
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        let home = claude_root.parent().ok_or(TransactionError::Unavailable)?;
+        Ok(Self {
+            home: Some(safe_fs::open_root(home).map_err(unavailable)?),
+            keys: Some(keys),
+            ..Self::open(seiri_root, claude_root)?
         })
     }
 
@@ -230,8 +269,13 @@ impl FileTransactions {
         let record = child(&record, "activation", false)?;
         let before = child(&record, "before", true)?;
         let after = child(&record, "after", true)?;
+        let key = changes
+            .iter()
+            .any(|change| change.target == TargetFile::McpConfig)
+            .then(|| self.backup_key(true))
+            .transpose()?;
         let manifest = Manifest {
-            version: 4,
+            version: 5,
             id: id.clone(),
             entries: changes
                 .iter()
@@ -247,11 +291,14 @@ impl FileTransactions {
             return Err(TransactionError::Limit);
         }
         for (index, change) in changes.iter().enumerate() {
-            if let Some(bytes) = &change.expected {
-                publish(&before, &format!("{index}.bin"), bytes)?;
-            }
-            if let Some(bytes) = &change.replacement {
-                publish(&after, &format!("{index}.bin"), bytes)?;
+            for (dir, side, bytes) in [
+                (&before, true, &change.expected),
+                (&after, false, &change.replacement),
+            ] {
+                if let Some(bytes) = bytes {
+                    let stored = stored(key.as_deref(), &id, index, side, &change.target, bytes)?;
+                    publish(dir, &format!("{index}.bin"), &stored)?;
+                }
             }
         }
         publish(&record, "manifest.json", &encoded)?;
@@ -304,18 +351,19 @@ impl FileTransactions {
         if !marker(&record, "completed")? || marker(&record, "rolled-back")? {
             return Err(TransactionError::Invalid);
         }
-        self.apply_locked(
-            unique_id(),
-            changes
-                .into_iter()
-                .map(|change| FileChange {
-                    target: change.target,
-                    expected: change.replacement,
-                    replacement: change.expected,
-                })
-                .collect(),
-            |_| Ok(()),
-        )
+        let mut reversed = Vec::with_capacity(changes.len());
+        for mut change in changes {
+            let mut change = FileChange {
+                target: change.target.clone(),
+                expected: change.replacement.take(),
+                replacement: change.expected.take(),
+            };
+            if change.target == TargetFile::McpConfig {
+                self.merge_undo(&mut change)?;
+            }
+            reversed.push(change);
+        }
+        self.apply_locked(unique_id(), reversed, |_| Ok(()))
     }
 
     /// Explicit only. Nothing reads or changes agent files automatically on startup.
@@ -423,7 +471,7 @@ impl FileTransactions {
         change: &FileChange,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
-        if &self.read(&change.target)? != expected {
+        if *Zeroizing::new(self.read(&change.target)?) != *expected {
             return Err(TransactionError::Conflict);
         }
         Ok(())
@@ -431,6 +479,9 @@ impl FileTransactions {
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
         if let TargetFile::SkillLink { name } = target {
             return self.read_link(name);
+        }
+        if *target == TargetFile::McpConfig {
+            return self.read_mcp();
         }
         let root = if *target == TargetFile::ActivationState {
             &self.seiri
@@ -446,6 +497,9 @@ impl FileTransactions {
     fn write(&self, target: &TargetFile, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
         if let TargetFile::SkillLink { name } = target {
             return self.write_link(name, bytes);
+        }
+        if *target == TargetFile::McpConfig {
+            return self.write_mcp(bytes);
         }
         let path = target.path()?;
         let root = if *target == TargetFile::ActivationState {
@@ -575,13 +629,13 @@ impl FileTransactions {
     fn rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
         // Check all targets before any restoration; unknown edits must not be overwritten.
         for change in changes {
-            if !known(change, &self.read(&change.target)?) {
+            if !known(change, &Zeroizing::new(self.read(&change.target)?)) {
                 return Err(TransactionError::Conflict);
             }
         }
         for change in changes.iter().rev() {
-            let current = self.read(&change.target)?;
-            if current == change.expected {
+            let current = Zeroizing::new(self.read(&change.target)?);
+            if *current == change.expected {
                 continue;
             }
             if !known(change, &current) {
@@ -628,7 +682,7 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1..=4)
+        if !matches!(manifest.version, 1..=5)
             || manifest.id != id
             || manifest.entries.is_empty()
             || manifest.entries.len() > MAX_FILES
@@ -641,6 +695,7 @@ impl FileTransactions {
             if (manifest.version == 1 && entry.target == TargetFile::ActivationState)
                 || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
                 || (manifest.version < 4 && entry.target == TargetFile::Settings)
+                || (manifest.version < 5 && entry.target == TargetFile::McpConfig)
             {
                 return Err(TransactionError::Invalid);
             }
@@ -657,17 +712,24 @@ impl FileTransactions {
         }
         validate_paths(&targets)?;
         Ok(TransactionArchive {
+            id: id.to_owned(),
             record,
             manifest,
             manifest_bytes: bytes.len(),
+            keys: self.keys.clone(),
+            key: std::cell::OnceCell::new(),
         })
     }
 }
 
 pub(crate) struct TransactionArchive {
+    id: String,
     record: Dir,
     manifest: Manifest,
     pub(crate) manifest_bytes: usize,
+    keys: Option<Arc<dyn Vault>>,
+    /// Fetched from the keyring at the first encrypted side.
+    key: std::cell::OnceCell<Zeroizing<[u8; 32]>>,
 }
 impl TransactionArchive {
     pub(crate) fn side(
@@ -685,13 +747,22 @@ impl TransactionArchive {
             return Err(TransactionError::Invalid);
         }
         let length = if before { entry.before } else { entry.after };
+        let sealed = *target == TargetFile::McpConfig;
         length
             .map(|length| {
                 let dir = child(&self.record, if before { "before" } else { "after" }, false)?;
-                let bytes = safe_fs::read(&dir, Path::new(&format!("{index}.bin")), length)
+                let stored = length + if sealed { OVERHEAD } else { 0 };
+                let bytes = safe_fs::read(&dir, Path::new(&format!("{index}.bin")), stored)
                     .map_err(unavailable)?;
-                if bytes.len() != length {
+                if bytes.len() != stored {
                     return Err(TransactionError::Invalid);
+                }
+                if sealed {
+                    let plain = self.open_side(index, before, &bytes)?;
+                    if plain.len() != length {
+                        return Err(TransactionError::Invalid);
+                    }
+                    return Ok(plain);
                 }
                 Ok(bytes)
             })
@@ -798,6 +869,9 @@ fn validate_paths(paths: &[PathBuf]) -> Result<(), TransactionError> {
     Ok(())
 }
 
+mod mcp_config;
+use crate::backup_crypto::OVERHEAD;
+use mcp_config::stored;
 #[cfg(test)]
 mod tests;
 fn child(parent: &Dir, name: &str, create: bool) -> Result<Dir, TransactionError> {

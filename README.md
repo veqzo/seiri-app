@@ -74,6 +74,8 @@ The local Windows measurement passed. The [full recorded result](bench/results/s
 
 `seiri_core::adapters::claude_code::ClaudeCodeInventory` accepts an explicit trusted absolute configuration root. `scan()` returns candidate kinds, relative paths and typed diagnostics. It checks only global `CLAUDE.md`, `skills/<name>/SKILL.md`, `agents/*.md` and `commands/*.md`. It reads directory names and filesystem metadata; it does not open file contents. Detected symlinks and Windows reparse points are reported and skipped. A collection above 2,048 entries is omitted with a diagnostic.
 
+`seiri_core::adapters::Adapter` is the adapter contract. `ClaudeCodeAdapter` implements `detect`, `read`, `plan`, `apply` (with backup), `revert` and `recover` on top of the inventory and file activation. `detect` looks for the binary in a supplied search path and never runs it. The Tauri activation commands call the adapter.
+
 The inventory does not look up a home directory or launch Claude Code. It is not connected to the desktop UI. These path-based checks provide a metadata snapshot; they are not a race-safe policy for future file reads or writes. YAML parsing, import, MCP, keyring access and activation remain unimplemented.
 
 Run the synthetic fixture tests without an installed agent:

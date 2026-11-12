@@ -1,7 +1,8 @@
 use crate::profiles::{run, ProfileState};
 use seiri_core::{
-    activation::{self, Status},
-    activation_apply::{self, PlanCache, PreparedView},
+    activation,
+    activation_apply::{PlanCache, PreparedView},
+    adapters::{Adapter, ClaudeCodeAdapter},
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,12 @@ pub(crate) fn home(_app: &tauri::AppHandle) -> Result<std::path::PathBuf, String
     crate::activation_smoke::home()
 }
 
+fn adapter(app: &tauri::AppHandle) -> Result<ClaudeCodeAdapter, String> {
+    let home = home(app)?;
+    ClaudeCodeAdapter::new(home.join(".seiri"), home.join(".claude"))
+        .map_err(|_| "The home folder is unavailable. Restart Seiri.".into())
+}
+
 #[tauri::command]
 pub async fn preview_profile_activation(
     app: tauri::AppHandle,
@@ -39,28 +46,18 @@ pub async fn preview_profile_activation(
     activation: tauri::State<'_, ActivationState>,
     name: String,
 ) -> Result<Preview, String> {
-    let home = home(&app)?;
+    let adapter = adapter(&app)?;
     let cache = Arc::clone(&activation.0);
     run(&state, move |store| {
         let mut cache = cache.lock().map_err(|_| CACHE_ERROR.to_string())?;
         cache.invalidate();
-        let comparison =
-            activation::preview(store, &home.join(".seiri"), &home.join(".claude"), &name)
-                .map_err(|error| error.to_string())?;
-        let mut draft =
-            activation_apply::prepare(store, &home.join(".seiri"), &home.join(".claude"), &name);
-        if comparison
-            .rows
-            .iter()
-            .any(|row| row.status == Status::Blocked)
-        {
-            draft.plan = None;
-            draft
-                .view
-                .blockers
-                .push("Resolve blocked library or target comparisons before activation.".into());
-        }
-        let activation = cache.replace(draft).map_err(|error| error.to_string())?;
+        let plan = adapter
+            .plan(store, &name)
+            .map_err(|error| error.to_string())?;
+        let comparison = plan.comparison;
+        let activation = cache
+            .replace(plan.draft)
+            .map_err(|error| error.to_string())?;
         Ok(Preview {
             comparison,
             activation,
@@ -77,21 +74,17 @@ pub async fn apply_profile_activation(
     token: String,
     acknowledged: bool,
 ) -> Result<Receipt, String> {
-    let home = home(&app)?;
+    let adapter = adapter(&app)?;
     let cache = Arc::clone(&activation.0);
     run(&state, move |store| {
         let mut cache = cache.lock().map_err(|_| CACHE_ERROR.to_string())?;
         let plan = cache.take(&token).map_err(|error| error.to_string())?;
-        plan.apply(
-            store,
-            &home.join(".seiri"),
-            &home.join(".claude"),
-            acknowledged,
-        )
-        .map(|record| Receipt {
-            backup_id: record.id,
-        })
-        .map_err(|error| error.to_string())
+        adapter
+            .apply(store, plan, acknowledged)
+            .map(|record| Receipt {
+                backup_id: record.id,
+            })
+            .map_err(|error| error.to_string())
     })
     .await
 }
@@ -104,23 +97,19 @@ pub async fn undo_profile_activation(
     transaction_id: String,
     acknowledged: bool,
 ) -> Result<Receipt, String> {
-    let home = home(&app)?;
+    let adapter = adapter(&app)?;
     let cache = Arc::clone(&activation.0);
     run(&state, move |_| {
         cache
             .lock()
             .map_err(|_| CACHE_ERROR.to_string())?
             .invalidate();
-        activation_apply::undo(
-            &home.join(".seiri"),
-            &home.join(".claude"),
-            &transaction_id,
-            acknowledged,
-        )
-        .map(|record| Receipt {
-            backup_id: record.id,
-        })
-        .map_err(|error| error.to_string())
+        adapter
+            .revert(&transaction_id, acknowledged)
+            .map(|record| Receipt {
+                backup_id: record.id,
+            })
+            .map_err(|error| error.to_string())
     })
     .await
 }
@@ -132,14 +121,15 @@ pub async fn recover_profile_activation(
     activation: tauri::State<'_, ActivationState>,
     acknowledged: bool,
 ) -> Result<(), String> {
-    let home = home(&app)?;
+    let adapter = adapter(&app)?;
     let cache = Arc::clone(&activation.0);
     run(&state, move |_| {
         cache
             .lock()
             .map_err(|_| CACHE_ERROR.to_string())?
             .invalidate();
-        activation_apply::recover(&home.join(".seiri"), &home.join(".claude"), acknowledged)
+        adapter
+            .recover(acknowledged)
             .map_err(|error| error.to_string())
     })
     .await

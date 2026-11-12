@@ -5,6 +5,7 @@
 //! rejected, including Windows reparse points. These path-based checks are not
 //! a race-safe authorization mechanism for future content reads or writes.
 
+pub use super::{Inventory, InventoryIssue, IssueKind, RootStatus};
 use super::{InventoryItem, ItemKind};
 use std::fs::{self, Metadata};
 use std::io;
@@ -12,37 +13,6 @@ use std::path::{Component, Path, PathBuf};
 
 /// The whole collection is omitted if this bound is exceeded.
 pub const MAX_COLLECTION_ENTRIES: usize = 2048;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RootStatus {
-    Missing,
-    Present,
-    Rejected,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum IssueKind {
-    LinkOrReparsePoint,
-    UnexpectedFileType,
-    MissingSkillManifest,
-    CollectionLimitExceeded,
-    Io(io::ErrorKind),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InventoryIssue {
-    pub relative_path: PathBuf,
-    pub kind: IssueKind,
-}
-
-/// Candidates and diagnostics must be consumed together; rejected or unreadable
-/// paths do not mean that the corresponding configuration is empty.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Inventory {
-    pub root_status: RootStatus,
-    pub items: Vec<InventoryItem>,
-    pub issues: Vec<InventoryIssue>,
-}
 
 /// Invalid root input; no filesystem operation has been attempted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +102,15 @@ impl ClaudeCodeInventory {
             .issues
             .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         inventory
+    }
+
+    /// The root check of `scan()` without the collection listing.
+    pub fn root_status(&self) -> RootStatus {
+        match self.metadata(Path::new("")) {
+            Ok(None) => RootStatus::Missing,
+            Ok(Some(metadata)) if !is_link(&metadata) && metadata.is_dir() => RootStatus::Present,
+            _ => RootStatus::Rejected,
+        }
     }
 
     fn metadata(&self, relative: &Path) -> io::Result<Option<Metadata>> {

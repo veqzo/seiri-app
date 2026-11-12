@@ -7,6 +7,7 @@ use crate::activation::{self, PreviewError, Status};
 use crate::activation_apply::{self, ActivationError, PreparedActivation};
 use crate::doctor;
 use crate::file_transactions::TransactionRecord;
+use crate::first_run;
 use crate::profile_store::ProfileStore;
 use crate::profiles::AgentId;
 use std::env;
@@ -40,6 +41,11 @@ impl ClaudeCodeAdapter {
             claude,
             inventory,
         })
+    }
+
+    /// Counts for the first-run screen; metadata only, no path in the result.
+    pub fn setup(&self, search_path: Option<&OsStr>) -> first_run::Setup {
+        first_run::summarize(&self.detect(search_path), &self.inventory.scan())
     }
 }
 

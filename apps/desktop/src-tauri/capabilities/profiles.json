@@ -1,6 +1,6 @@
 {
   "identifier": "profiles",
-  "description": "Profile summaries and named global profile operations, and the read-only Doctor, in the main local window only.",
+  "description": "Profile summaries and named global profile operations, the read-only Doctor and the read-only setup detection, in the main local window only.",
   "windows": ["main"],
-  "permissions": ["allow-list-profiles", "allow-create-profile", "allow-rename-profile", "allow-duplicate-profile", "allow-load-profile-references", "allow-save-profile-references", "allow-estimate-profile-tokens", "allow-list-library", "allow-preview-library-item", "allow-import-claude-library", "allow-import-claude-mcp", "allow-preview-profile-activation", "allow-apply-profile-activation", "allow-undo-profile-activation", "allow-recover-profile-activation", "allow-run-doctor"]
+  "permissions": ["allow-list-profiles", "allow-create-profile", "allow-rename-profile", "allow-duplicate-profile", "allow-load-profile-references", "allow-save-profile-references", "allow-estimate-profile-tokens", "allow-list-library", "allow-preview-library-item", "allow-import-claude-library", "allow-import-claude-mcp", "allow-preview-profile-activation", "allow-apply-profile-activation", "allow-undo-profile-activation", "allow-recover-profile-activation", "allow-run-doctor", "allow-detect-setup"]
 }

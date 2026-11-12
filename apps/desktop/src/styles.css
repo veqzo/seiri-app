@@ -1028,6 +1028,220 @@ button[data-variant="default"]:disabled {
 .doctor-locations li {
   margin: 0 0 4px;
 }
+.first-run-shell {
+  grid-template-columns: 400px minmax(0, 1fr);
+}
+.welcome-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 48px 44px 36px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  overflow: auto;
+}
+.welcome-panel h1 {
+  font-size: var(--font-size-welcome);
+  line-height: 1.25;
+  margin: 0 0 14px;
+}
+.welcome-text {
+  margin: 0 0 32px;
+  color: var(--muted-foreground);
+  line-height: 1.55;
+}
+.welcome-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.welcome-steps li {
+  display: flex;
+  gap: 12px;
+}
+.welcome-steps p {
+  margin: 3px 0 0;
+  color: var(--muted-foreground);
+  font-size: var(--font-size-secondary);
+}
+.welcome-marker {
+  flex: 0 0 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  font-size: var(--font-size-caption);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  background: var(--card);
+}
+.welcome-steps [aria-current="step"] .welcome-marker {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.welcome-privacy {
+  margin: auto 0 0;
+  padding-top: 32px;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  color: var(--muted-foreground);
+  font-size: var(--font-size-caption);
+}
+.welcome-privacy svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+main.first-run {
+  padding: 44px 56px 32px;
+  overflow: auto;
+}
+.first-run-heading {
+  font-size: var(--font-size-dialog-title);
+  font-weight: 600;
+  margin: 0 0 12px;
+}
+.setup-list {
+  list-style: none;
+  margin: 0 0 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel-token);
+  background: var(--card);
+}
+.setup-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+}
+.setup-row + .setup-row {
+  border-top: 1px solid var(--border);
+}
+.setup-option {
+  padding-left: 46px;
+}
+.setup-row input[type="checkbox"] {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--primary);
+}
+.setup-icon {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-top: -4px;
+  border-radius: var(--radius-md-token);
+  background: var(--secondary);
+  color: var(--muted-foreground);
+}
+.setup-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.setup-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.setup-text label {
+  font-weight: 500;
+}
+.setup-path,
+.setup-counts {
+  color: var(--muted-foreground);
+  font-size: var(--font-size-secondary);
+}
+.setup-path {
+  font-family: var(--font-family-mono);
+}
+.setup-counts {
+  font-variant-numeric: tabular-nums;
+}
+.setup-note {
+  color: var(--warning);
+  font-size: var(--font-size-secondary);
+}
+.setup-pill {
+  flex-shrink: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: var(--font-size-caption);
+}
+.setup-pill.found {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.setup-pill.missing {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.import-plan {
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-panel-token);
+  background: var(--primary-soft);
+}
+.import-plan p {
+  margin: 4px 0 0;
+  color: var(--muted-foreground);
+  font-size: var(--font-size-secondary);
+}
+.first-run-footer {
+  margin-top: auto;
+  padding-top: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: var(--font-size-secondary);
+}
+.first-run-footer button {
+  height: 34px;
+}
+@media (max-width: 900px) {
+  .first-run-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 40px auto minmax(0, 1fr);
+    overflow: auto;
+    height: auto;
+    min-height: 100dvh;
+  }
+  .welcome-panel {
+    padding: 24px 20px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    overflow: visible;
+  }
+  .welcome-text {
+    margin-bottom: 20px;
+  }
+  .welcome-privacy {
+    padding-top: 20px;
+  }
+  main.first-run {
+    padding: 24px 20px;
+    overflow: visible;
+  }
+  .setup-option {
+    padding-left: 16px;
+  }
+}
 @media (max-width: 640px) {
   .doctor-tile {
     flex-direction: column;

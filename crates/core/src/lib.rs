@@ -5,6 +5,7 @@ pub mod activation_apply;
 pub mod adapters;
 pub mod doctor;
 pub mod file_transactions;
+pub mod first_run;
 pub mod library;
 pub mod mcp;
 pub mod profile_store;

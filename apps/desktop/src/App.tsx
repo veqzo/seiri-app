@@ -14,6 +14,8 @@ import { useProfiles } from "@/lib/profiles";
 import { Library as LibraryPage } from "@/components/library";
 import { useLibrary } from "@/lib/library";
 import { Doctor } from "@/components/doctor";
+import { FirstRun } from "@/components/first-run";
+import { standardProfile, useSetupDetection } from "@/lib/first-run";
 import {
   applyTheme,
   readTheme,
@@ -36,6 +38,22 @@ export function App() {
     "profiles",
   );
   const [editing, setEditing] = useState(false);
+  // Decided once per start (docs/p1-first-run.md, "Trigger").
+  const [firstRun, setFirstRun] = useState<"pending" | "detect" | "show" | "done">(
+    "pending",
+  );
+  if (firstRun === "pending" && !profiles.loading && !library.loading) {
+    const empty =
+      profiles.available &&
+      !profiles.loadError &&
+      !library.error &&
+      profiles.profiles.length === 0 &&
+      library.items.length === 0;
+    setFirstRun(empty ? "detect" : "done");
+  }
+  const detection = useSetupDetection(firstRun === "detect");
+  if (firstRun === "detect" && detection.status !== "loading")
+    setFirstRun(detection.status === "ready" ? "show" : "done");
 
   useEffect(() => {
     applyTheme(theme);
@@ -47,12 +65,21 @@ export function App() {
     setTheme(value);
   }
 
-  return (
-    <div className="app-shell">
-      <a className="skip-link" href="#main">
-        Skip to content
-      </a>
-      <header className="app-header">
+  function finishImport() {
+    profiles.reload();
+    library.reload();
+    profiles.select(standardProfile);
+    setPage("profiles");
+    setFirstRun("done");
+  }
+
+  const skipLink = (
+    <a className="skip-link" href="#main">
+      Skip to content
+    </a>
+  );
+  const header = (
+    <header className="app-header">
         <div className="brand">
           <span className="brand-mark" lang="ja" aria-hidden="true">
             整
@@ -63,7 +90,26 @@ export function App() {
           Your agent setups, in one place
         </span>
         <span className="build-label">Pre-alpha</span>
-      </header>
+    </header>
+  );
+
+  if (firstRun === "show" && detection.status === "ready")
+    return (
+      <div className="app-shell first-run-shell">
+        {skipLink}
+        {header}
+        <FirstRun
+          setup={detection.setup}
+          onImported={finishImport}
+          onSkip={() => setFirstRun("done")}
+        />
+      </div>
+    );
+
+  return (
+    <div className="app-shell">
+      {skipLink}
+      {header}
 
       <aside className="sidebar" aria-label="Sidebar">
         <nav aria-label="Main navigation">

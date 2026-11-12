@@ -64,6 +64,7 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-undo-profile-activation",
     "allow-recover-profile-activation",
     "allow-run-doctor",
+    "allow-detect-setup",
   ]);
   assert.equal(config.app.withGlobalTauri, false);
   assert.equal(config.app.windows[0].decorations, true);

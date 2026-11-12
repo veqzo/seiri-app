@@ -17,6 +17,7 @@ fn main() {
             "undo_profile_activation",
             "recover_profile_activation",
             "run_doctor",
+            "detect_setup",
         ]),
     ))
     .expect("failed to build Tauri permissions");

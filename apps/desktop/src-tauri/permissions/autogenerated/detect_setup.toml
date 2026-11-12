@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-detect-setup"
+description = "Enables the detect_setup command without any pre-configured scope."
+commands.allow = ["detect_setup"]
+
+[[permission]]
+identifier = "deny-detect-setup"
+description = "Denies the detect_setup command without any pre-configured scope."
+commands.deny = ["detect_setup"]

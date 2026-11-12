@@ -7,6 +7,7 @@ mod activation;
 #[cfg(feature = "activation-smoke")]
 mod activation_smoke;
 mod doctor;
+mod first_run;
 mod library;
 mod profiles;
 #[cfg(feature = "startup-bench")]
@@ -47,6 +48,7 @@ fn main() {
             activation::undo_profile_activation,
             activation::recover_profile_activation,
             doctor::run_doctor,
+            first_run::detect_setup,
             library::list_library,
             library::preview_library_item,
             library::import_claude_library,

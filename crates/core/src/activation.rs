@@ -48,7 +48,6 @@ pub struct PreviewRow {
 pub struct Preview {
     pub profile: String,
     pub rows: Vec<PreviewRow>,
-    pub settings_deferred: bool,
     pub tool_rules_deferred: bool,
 }
 
@@ -92,11 +91,10 @@ pub fn preview(
     {
         return Err(PreviewError::Limit);
     }
-    let (settings_deferred, tool_rules_deferred) = document.has_activation_overlays();
+    let tool_rules_deferred = document.has_tool_rules();
     let mut result = Preview {
         profile: profile.name.clone(),
         rows: Vec::new(),
-        settings_deferred,
         tool_rules_deferred,
     };
     // Retain failed opens as row-level blockers. No absent directory is created.

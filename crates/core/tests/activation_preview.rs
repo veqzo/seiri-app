@@ -209,11 +209,11 @@ fn source_size_and_skill_entry_limits_fail_closed() {
 }
 
 #[test]
-fn reports_opaque_settings_and_tool_rules_without_their_values() {
+fn reports_opaque_tool_rules_without_their_values() {
     let f = Fixture::new();
     f.profile("[settings.claude]\nmodel = 'private-model'\n[mcp_tools]\ntools = ['private-tool']");
     let plan = f.plan().unwrap();
-    assert!(plan.settings_deferred && plan.tool_rules_deferred);
+    assert!(plan.tool_rules_deferred);
     assert!(!serde_json::to_string(&plan).unwrap().contains("private-"));
 }
 

@@ -12,5 +12,6 @@ pub mod profile_store;
 pub mod profiles;
 mod safe_fs;
 pub mod session_detect;
+pub mod settings_overlay;
 mod skill_link;
 pub mod token_estimate;

@@ -25,7 +25,7 @@ async function desktop(page: Page, mode: "normal" | "retry" | "empty" | "slow" =
       if (mode === "retry" && root.previewCalls === 1) throw "The saved profile is unavailable. Close the preview and reload profiles.";
       if (mode === "retry" && root.previewCalls === 3) throw "The preview exceeded its file, size or item limit. Reduce the profile contents and retry.";
       if (mode === "slow") await new Promise((resolve) => setTimeout(resolve, 600));
-      return { profile: "backend", settingsDeferred: mode !== "empty", toolRulesDeferred: mode !== "empty", rows: mode === "empty" ? [] : [
+      return { profile: "backend", toolRulesDeferred: mode !== "empty", rows: mode === "empty" ? [] : [
         { kind: "skill", name: "new-skill", target: "~/.claude/skills/new-skill/", status: root.previewCalls > 1 ? "unchanged" : "create", reason: null },
         { kind: "command", name: "same-command", target: "~/.claude/commands/same-command.md", status: "unchanged", reason: null },
         { kind: "instructions", name: "concise", target: "~/.claude/CLAUDE.md", status: "replace", reason: null },
@@ -45,7 +45,7 @@ test("compares without mutations, refreshes and restores keyboard focus", async 
   await expect(page.getByText("Would replace", { exact: true })).toBeVisible();
   await expect(page.getByText("Blocked", { exact: true })).toBeVisible();
   await expect(page.getByText("Not supported yet", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Settings overlays and MCP tool rules/)).toBeVisible();
+  await expect(page.getByText("MCP tool rules are not compared yet.")).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: /^Library/ })).toBeDisabled();
   await expect(page.getByRole("button", { name: "New profile", exact: true })).toBeDisabled();
   await expect(page.locator(".activation-preview img, .activation-preview script")).toHaveCount(0);

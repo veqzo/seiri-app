@@ -9,6 +9,7 @@ use crate::{
     profile_store::{unique_id, validate_name, ProfileStore},
     profiles::{AgentId, ProfileDocument, Scope},
     safe_fs,
+    settings_overlay::{self, SettingRow, SettingsOwnership},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,6 +38,8 @@ pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(windows) {
 pub enum ActivationError {
     Expired,
     Unsupported,
+    SettingsKey,
+    SettingsFile,
     Unavailable,
     Conflict,
     Limit,
@@ -47,7 +50,9 @@ impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Expired => "This activation preview expired or was already used. Refresh the preview before trying again.",
-            Self::Unsupported => "Activation supports global Claude file profiles only. Remove MCP entries, settings, tool rules, unsupported filenames and empty-only skill directories before retrying.",
+            Self::Unsupported => "Activation supports global Claude file profiles only. Remove MCP entries, tool rules, unsupported filenames and empty-only skill directories before retrying.",
+            Self::SettingsKey => "Claude settings in a profile may set only model, outputStyle and language (non-empty text up to 128 characters) and alwaysThinkingEnabled (true or false). Remove other settings keys before retrying.",
+            Self::SettingsFile => "~/.claude/settings.json cannot be changed safely. It must be a plain file with a strict JSON object, unique top-level keys and at most 256 KiB. Fix the file, then refresh the preview.",
             Self::Unavailable => "Activation data is unavailable or unsafe. Check local files and backups, then refresh the preview.",
             Self::Conflict => "The profile, library, active state or managed files changed. Refresh the preview before trying again.",
             Self::Limit => "Activation exceeds its file, snapshot or archive limit. Reduce the profile contents before retrying.",
@@ -133,6 +138,7 @@ pub struct ActivationView {
     pub recovery_required: bool,
     pub blockers: Vec<String>,
     pub changes: Vec<ChangeSummary>,
+    pub settings: Vec<SettingRow>,
     pub managed_files: usize,
     pub running_sessions: usize,
     pub sessions_unverified: bool,
@@ -163,6 +169,8 @@ struct ManagedState {
     profile: String,
     transaction: String,
     files: Vec<ManagedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<SettingsOwnership>,
 }
 
 pub struct Draft {
@@ -207,6 +215,7 @@ pub fn prepare_with(
         recovery_required: false,
         blockers: vec![],
         changes: vec![],
+        settings: vec![],
         managed_files: 0,
         running_sessions: 0,
         sessions_unverified: false,
@@ -236,7 +245,9 @@ pub fn prepare_with(
             reads: &mut reads,
         };
         let mut old = BTreeMap::new();
-        if let Some(state) = state {
+        let mut owned_settings = None;
+        if let Some(mut state) = state {
+            owned_settings = state.settings.take();
             let archived = archives.state(&state.transaction)?;
             if archived.as_ref() != state_bytes.as_ref() {
                 return Err(ActivationError::Conflict);
@@ -338,12 +349,20 @@ pub fn prepare_with(
                 replacement,
             });
         }
+        let settings = plan_settings(
+            &transactions,
+            &document,
+            owned_settings.as_ref(),
+            &mut view,
+            &mut changes,
+        )?;
         view.managed_files = files.len();
         let state = ManagedState {
-            version: 2,
+            version: 3,
             profile: name.into(),
             transaction: id.clone(),
             files,
+            settings,
         };
         let encoded = serde_json::to_vec(&state).map_err(|_| ActivationError::Unavailable)?;
         changes.push(FileChange {
@@ -368,6 +387,7 @@ pub fn prepare_with(
         },
         Err(error) => {
             view.changes.clear();
+            view.settings.clear();
             view.blockers.push(error.to_string());
             Draft { view, plan: None }
         }
@@ -448,12 +468,56 @@ fn acknowledge(value: bool) -> Result<(), ActivationError> {
     }
 }
 
+/// Plans the `settings.json` overlay; adds a change only when the bytes differ.
+fn plan_settings(
+    transactions: &FileTransactions,
+    document: &ProfileDocument,
+    owned: Option<&SettingsOwnership>,
+    view: &mut ActivationView,
+    changes: &mut Vec<FileChange>,
+) -> Result<Option<SettingsOwnership>, ActivationError> {
+    let wanted = settings_overlay::desired(document.settings_table())
+        .map_err(|_| ActivationError::SettingsKey)?;
+    if wanted.is_empty() && owned.is_none() {
+        return Ok(None);
+    }
+    let current = transactions
+        .read(&TargetFile::Settings)
+        .map_err(|error| match error {
+            TransactionError::RecoveryRequired => ActivationError::RecoveryRequired,
+            _ => ActivationError::SettingsFile,
+        })?;
+    let outcome = settings_overlay::plan(current.as_deref(), &wanted, owned)
+        .map_err(|_| ActivationError::SettingsFile)?;
+    view.settings = outcome.rows;
+    if outcome.bytes != current {
+        view.changes.push(ChangeSummary {
+            target: "~/.claude/settings.json".into(),
+            action: match (&current, &outcome.bytes) {
+                (None, _) => "create",
+                (_, None) => "remove",
+                _ => "replace",
+            },
+        });
+        changes.push(FileChange {
+            target: TargetFile::Settings,
+            expected: current,
+            replacement: outcome.bytes,
+        });
+    }
+    Ok(outcome.owned)
+}
+
 fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationError> {
     bytes
         .map(|bytes| {
             let state: ManagedState =
                 serde_json::from_slice(bytes).map_err(|_| ActivationError::Unavailable)?;
-            if !matches!(state.version, 1 | 2)
+            if !matches!(state.version, 1..=3)
+                || state
+                    .settings
+                    .as_ref()
+                    .is_some_and(|owned| state.version < 3 || !owned.valid())
                 || validate_name(&state.profile).is_err()
                 || !file_transactions::valid_id(&state.transaction)
                 || state.files.len() > 4095
@@ -462,8 +526,10 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
             }
             let mut checks = Vec::new();
             for file in &state.files {
-                if file.target == TargetFile::ActivationState
-                    || (state.version == 1 && matches!(file.target, TargetFile::SkillLink { .. }))
+                if matches!(
+                    file.target,
+                    TargetFile::ActivationState | TargetFile::Settings
+                ) || (state.version == 1 && matches!(file.target, TargetFile::SkillLink { .. }))
                     || file.index >= 4096
                     || file.baseline.index >= 4096
                     || !file_transactions::valid_id(&file.baseline.record)
@@ -487,12 +553,10 @@ fn desired_files(
     seiri: &Path,
 ) -> Result<DesiredFiles, ActivationError> {
     let profile = document.summary();
-    let (settings, tools) = document.has_activation_overlays();
     if profile.scope != Scope::Global
         || profile.targets != [AgentId::Claude]
         || !profile.mcp.is_empty()
-        || settings
-        || tools
+        || document.has_tool_rules()
     {
         return Err(ActivationError::Unsupported);
     }
@@ -797,6 +861,7 @@ mod cache_tests {
                 recovery_required: false,
                 blockers: vec![],
                 changes: vec![],
+                settings: vec![],
                 managed_files: 0,
                 running_sessions: 0,
                 sessions_unverified: false,

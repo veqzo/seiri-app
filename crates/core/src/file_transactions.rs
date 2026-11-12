@@ -37,6 +37,8 @@ pub enum TargetFile {
     SkillLink {
         name: String,
     },
+    /// `settings.json`; only allowlisted top-level keys change (ADR 0025).
+    Settings,
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -47,6 +49,7 @@ impl TargetFile {
         let path = match self {
             Self::ActivationState => PathBuf::from("activation-state.json"),
             Self::Instructions => PathBuf::from("CLAUDE.md"),
+            Self::Settings => PathBuf::from("settings.json"),
             Self::Agent { name } => named("agents", name)?,
             Self::Command { name } => named("commands", name)?,
             Self::SkillLink { name } => {
@@ -228,7 +231,7 @@ impl FileTransactions {
         let before = child(&record, "before", true)?;
         let after = child(&record, "after", true)?;
         let manifest = Manifest {
-            version: 3,
+            version: 4,
             id: id.clone(),
             entries: changes
                 .iter()
@@ -625,7 +628,7 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1..=3)
+        if !matches!(manifest.version, 1..=4)
             || manifest.id != id
             || manifest.entries.is_empty()
             || manifest.entries.len() > MAX_FILES
@@ -637,6 +640,7 @@ impl FileTransactions {
         for entry in &manifest.entries {
             if (manifest.version == 1 && entry.target == TargetFile::ActivationState)
                 || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
+                || (manifest.version < 4 && entry.target == TargetFile::Settings)
             {
                 return Err(TransactionError::Invalid);
             }

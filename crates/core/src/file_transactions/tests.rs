@@ -697,6 +697,31 @@ fn a_foreign_skill_folder_is_a_link_conflict_and_stays() {
 }
 
 #[test]
+fn settings_targets_need_manifest_version_4() {
+    let f = Fixture::new();
+    f.file("claude/settings.json", "{}");
+    let store = f.store();
+    let record = store
+        .apply(vec![FileChange {
+            target: TargetFile::Settings,
+            expected: Some(b"{}".to_vec()),
+            replacement: Some(b"{\"model\": \"sonnet\"}".to_vec()),
+        }])
+        .unwrap();
+    assert_eq!(f.bytes("claude/settings.json"), b"{\"model\": \"sonnet\"}");
+    let manifest = f.record_path(&record.id).join("manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace("\"version\":4", "\"version\":3")).unwrap();
+    assert_eq!(
+        store.undo(&record.id).err(),
+        Some(TransactionError::Invalid)
+    );
+    fs::write(&manifest, text).unwrap();
+    store.undo(&record.id).unwrap();
+    assert_eq!(f.bytes("claude/settings.json"), b"{}");
+}
+
+#[test]
 fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
     let f = Fixture::new();
     let store = f.store();
@@ -708,8 +733,8 @@ fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
     let record = store.apply(vec![link("demo", None, Some(&a))]).unwrap();
     let manifest = f.record_path(&record.id).join("manifest.json");
     let text = fs::read_to_string(&manifest).unwrap();
-    assert!(text.contains("\"version\":3"));
-    fs::write(&manifest, text.replace("\"version\":3", "\"version\":2")).unwrap();
+    assert!(text.contains("\"version\":4"));
+    fs::write(&manifest, text.replace("\"version\":4", "\"version\":2")).unwrap();
     assert_eq!(
         store.undo(&record.id).err(),
         Some(TransactionError::Invalid)

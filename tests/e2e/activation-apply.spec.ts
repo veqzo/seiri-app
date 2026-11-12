@@ -3,7 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { readFileSync } from "node:fs";
 const config = JSON.parse(readFileSync(new URL("../../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 
-async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" | "sessions" = "normal") {
+async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" | "sessions" | "settings" = "normal") {
   await page.route("**/*", async (route) => {
     if (!route.request().isNavigationRequest()) return route.continue();
     const response = await route.fetch();
@@ -22,11 +22,15 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
         calls += 1;
         if (mode === "refresh-failure" && active) throw "The saved profile is unavailable. Close the preview and reload profiles.";
         token = mode === "blocked" || pending ? null : `plan-${calls}`;
-        return { profile: "backend", settingsDeferred: false, toolRulesDeferred: false,
+        return { profile: "backend", toolRulesDeferred: false,
           rows: [{ kind: "command", name: "check", target: "~/.claude/commands/check.md", status: active ? "unchanged" : "create", reason: null }],
           activation: { token, activeProfile: active ? "backend" : null, undoTransaction: active ? "123-456-789" : null, recoveryRequired: pending,
             blockers: mode === "blocked" ? ["Activation supports global Claude file profiles only. Remove MCP entries before retrying."] : pending ? ["A pending activation needs recovery before another change can run."] : [],
             changes: active || pending || mode === "blocked" ? [] : [{ target: "~/.claude/commands/check.md", action: "create" }], managedFiles: 1,
+            settings: mode === "settings" && !active ? [
+              { key: "model", current: "\"opus\"", next: "\"sonnet\"", action: "set", changedOutside: false },
+              { key: "language", current: "\"English\"", next: null, action: "released", changedOutside: true },
+            ] : [],
             runningSessions: mode === "sessions" ? 2 : 0, sessionsUnverified: false } };
       }
       if (!args.acknowledged) throw new Error("Missing native acknowledgement");
@@ -82,6 +86,20 @@ test("warns while Claude Code sessions run", async ({ page }) => {
 test("shows no session warning when none run", async ({ page }) => {
   await desktop(page);
   await expect(page.getByText("No running Claude Code session found.", { exact: false })).toBeVisible();
+});
+
+test("shows only overlay settings keys with their change", async ({ page }) => {
+  await desktop(page, "settings");
+  const list = page.getByRole("list", { name: "Planned settings changes" });
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await expect(list).toContainText("\"opus\" → \"sonnet\"");
+  await expect(list).toContainText("Keep current value: \"English\"");
+  await expect(list).toContainText("Changed outside Seiri");
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    const results = await new AxeBuilder({ page }).include(".activation-plan").analyze();
+    expect(results.violations).toEqual([]);
+  }
 });
 
 test("blocked profiles offer no partial apply", async ({ page }) => {

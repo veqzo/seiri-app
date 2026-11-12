@@ -167,15 +167,17 @@ impl ProfileDocument {
         &self.summary
     }
 
-    /// Presence only: preview must not expose opaque settings values.
-    pub fn has_activation_overlays(&self) -> (bool, bool) {
-        let nonempty = |key| {
-            self.document
-                .get(key)
-                .and_then(Item::as_table_like)
-                .is_some_and(|table| !table.is_empty())
-        };
-        (nonempty("settings"), nonempty("mcp_tools"))
+    /// Presence only: preview must not expose tool rule values.
+    pub fn has_tool_rules(&self) -> bool {
+        self.document
+            .get("mcp_tools")
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| !table.is_empty())
+    }
+
+    /// The raw `[settings]` table; `settings_overlay::desired` validates it.
+    pub(crate) fn settings_table(&self) -> Option<&dyn toml_edit::TableLike> {
+        self.document.get("settings").and_then(Item::as_table_like)
     }
 
     /// Validation failures leave both the document and summary unchanged.

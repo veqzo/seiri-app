@@ -13,7 +13,6 @@ interface Preview {
     status: "create" | "unchanged" | "replace" | "blocked" | "deferred";
     reason: "sourceUnavailable" | "targetUnavailable" | "instructionSections" | "mcpWriterPending" | null;
   }[];
-  settingsDeferred: boolean;
   toolRulesDeferred: boolean;
   activation?: {
     token: string | null;
@@ -22,10 +21,27 @@ interface Preview {
     recoveryRequired: boolean;
     blockers: string[];
     changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
+    settings: SettingRow[];
     managedFiles: number;
     runningSessions: number;
     sessionsUnverified: boolean;
   };
+}
+interface SettingRow {
+  key: string;
+  current: string | null;
+  next: string | null;
+  action: "set" | "unchanged" | "restore" | "remove" | "released";
+  changedOutside: boolean;
+}
+function settingChange(row: SettingRow) {
+  switch (row.action) {
+    case "set": return `${row.current ?? "Not set"} → ${row.next}`;
+    case "unchanged": return `Unchanged: ${row.next}`;
+    case "restore": return `Restore original: ${row.next}`;
+    case "remove": return "Remove (not set before)";
+    case "released": return `Keep current value: ${row.current ?? "Not set"}`;
+  }
 }
 type Operation = "apply" | "undo" | "recover";
 const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation" };
@@ -186,15 +202,20 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
               {row.reason && <p className="activation-reason">{reasons[row.reason]}</p>}
             </li>)}
           </ul>}
-        {(result.settingsDeferred || result.toolRulesDeferred) && <p className="profile-notice">{[result.settingsDeferred && "Settings overlays", result.toolRulesDeferred && "MCP tool rules"].filter(Boolean).join(" and ")} are not compared yet.</p>}
+        {result.toolRulesDeferred && <p className="profile-notice">MCP tool rules are not compared yet.</p>}
         {activation ? <section className="activation-plan" aria-label="File activation">
           <h3>Claude Code files</h3>
-          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies configure new Claude Code sessions. MCP and settings activation remain unavailable.</p>
+          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies and settings keys configure new Claude Code sessions. MCP activation remains unavailable.</p>
           {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
           {canApply && <>
             <h4>Planned file changes</h4>
             {activation.changes.length > 0 ? <ul className="activation-file-changes" aria-label="Planned file changes">{activation.changes.map((change) => <li key={change.target}><span className="activation-target">{change.target}</span><span>{({ create: "Create", replace: "Replace", restore: "Restore original", remove: "Remove managed file" })[change.action]}</span></li>)}</ul> : <p className="profile-notice">Files already match. Activation records this selection and its original baseline for later switches.</p>}
             <p className="profile-notice">{activation.managedFiles} {activation.managedFiles === 1 ? "file" : "files"} will be managed. Previously managed files outside this selection return to their original state. Other files remain untouched.</p>
+            {activation.settings.length > 0 && <>
+              <h4>Claude settings</h4>
+              <ul className="activation-file-changes" aria-label="Planned settings changes">{activation.settings.map((row) => <li key={row.key}><span className="activation-target">{row.key}</span><span>{settingChange(row)}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
+              <p className="profile-notice">Only these keys in ~/.claude/settings.json change. Other settings remain untouched and are not shown.</p>
+            </>}
           </>}
           <div className="profile-actions activation-controls">
             {canApply && <Button disabled={busy || !!error} onClick={(event) => confirm("apply", event.currentTarget)}>Activate file profile</Button>}

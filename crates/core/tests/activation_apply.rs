@@ -236,7 +236,7 @@ fn unsupported_profiles_and_empty_or_nonportable_bundles_never_offer_partial_app
     f.file("seiri/library/commands/check.md", "source");
     for content in [
         "commands=['check']\nmcp=['server']",
-        "commands=['check']\n[settings.claude]\nmodel='x'",
+        "commands=['check']\n[settings.claude]\nhooks={}",
         "commands=['check']\n[mcp_tools]\nserver=['tool']",
     ] {
         f.profile("a", content);
@@ -283,4 +283,95 @@ fn pending_recovery_blocks_plan_and_preserves_a_completed_state() {
     assert!(draft.view.recovery_required && draft.plan.is_none());
     activation_apply::recover(&f.0.join("seiri"), &f.0.join("claude"), true).unwrap();
     assert!(f.draft("a").plan.is_some());
+}
+
+const SETTINGS: &str =
+    "{\r\n  \"env\": {\"TOKEN\": \"secret-value\"},\r\n  \"model\": \"opus\"\r\n}\r\n";
+
+#[test]
+fn settings_overlay_switches_and_returns_byte_identical() {
+    let f = Fixture::new();
+    f.profile(
+        "a",
+        "[settings.claude]\nmodel='sonnet'\nalwaysThinkingEnabled=true",
+    );
+    f.profile(
+        "b",
+        "[settings.claude]\nlanguage='Deutsch'\noutputStyle='Explanatory'",
+    );
+    f.profile("empty", "");
+    f.file("claude/settings.json", SETTINGS);
+    let draft = f.draft("a");
+    let shown = serde_json::to_string(&draft.view).unwrap();
+    assert!(!shown.contains("secret-value") && !shown.contains("TOKEN"));
+    assert_eq!(draft.view.settings.len(), 2);
+    f.apply("a");
+    let a = f.bytes("claude/settings.json");
+    let value: serde_json::Value = serde_json::from_slice(&a).unwrap();
+    assert_eq!(value["model"], "sonnet");
+    assert_eq!(value["env"]["TOKEN"], "secret-value");
+    f.apply("b");
+    f.apply("a");
+    assert_eq!(f.bytes("claude/settings.json"), a);
+    f.apply("empty");
+    assert_eq!(f.bytes("claude/settings.json"), SETTINGS.as_bytes());
+    assert!(f.draft("empty").view.changes.is_empty());
+}
+
+#[test]
+fn settings_changed_by_claude_survive_and_block_only_undo() {
+    let f = Fixture::new();
+    f.profile("a", "[settings.claude]\nmodel='sonnet'");
+    f.profile("empty", "");
+    f.file("claude/settings.json", SETTINGS);
+    let id = f.apply("a");
+    let edited = String::from_utf8(f.bytes("claude/settings.json"))
+        .unwrap()
+        .replace("\"sonnet\"", "\"haiku\"");
+    f.file("claude/settings.json", &edited);
+    assert_eq!(f.undo(&id), Err(ActivationError::Conflict));
+    let draft = f.draft("empty");
+    assert_eq!(draft.view.settings[0].action, "released");
+    assert!(draft.view.settings[0].changed_outside);
+    f.apply("empty");
+    assert_eq!(f.bytes("claude/settings.json"), edited.as_bytes());
+}
+
+#[test]
+fn settings_undo_restores_the_file_and_an_absent_file_is_removed_again() {
+    let f = Fixture::new();
+    f.profile("a", "[settings.claude]\nmodel='sonnet'");
+    f.profile("empty", "");
+    f.file("claude/settings.json", SETTINGS);
+    let id = f.apply("a");
+    f.undo(&id).unwrap();
+    assert_eq!(f.bytes("claude/settings.json"), SETTINGS.as_bytes());
+    fs::remove_file(f.0.join("claude/settings.json")).unwrap();
+    f.apply("a");
+    assert_eq!(
+        f.bytes("claude/settings.json"),
+        b"{\n  \"model\": \"sonnet\"\n}\n"
+    );
+    f.apply("empty");
+    assert!(!f.0.join("claude/settings.json").exists());
+}
+
+#[test]
+fn unsafe_settings_keys_and_files_block_with_their_own_message() {
+    let f = Fixture::new();
+    f.profile("hooks", "[settings.claude]\nhooks={}");
+    f.profile("a", "[settings.claude]\nmodel='sonnet'");
+    let blockers = f.draft("hooks").view.blockers;
+    assert_eq!(blockers, [ActivationError::SettingsKey.to_string()]);
+    for bad in ["[]", "{\"model\": 1, \"model\": 2}", "{// x\n}"] {
+        f.file("claude/settings.json", bad);
+        let draft = f.draft("a");
+        assert!(draft.plan.is_none());
+        assert_eq!(
+            draft.view.blockers,
+            [ActivationError::SettingsFile.to_string()]
+        );
+        assert!(draft.view.settings.is_empty());
+        assert_eq!(f.bytes("claude/settings.json"), bad.as_bytes());
+    }
 }

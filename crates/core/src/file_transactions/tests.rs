@@ -625,3 +625,94 @@ fn legacy_v1_file_records_remain_readable_but_cannot_target_internal_state() {
         Some(TransactionError::Invalid)
     );
 }
+
+fn link(name: &str, before: Option<&str>, after: Option<&str>) -> FileChange {
+    FileChange {
+        target: TargetFile::SkillLink { name: name.into() },
+        expected: before.map(|id| id.as_bytes().to_vec()),
+        replacement: after.map(|id| id.as_bytes().to_vec()),
+    }
+}
+fn snapshot(store: &FileTransactions) -> String {
+    let id = unique_id();
+    store
+        .write_snapshot(
+            &id,
+            "demo",
+            &[(vec!["SKILL.md".into()], id.as_bytes().to_vec())],
+        )
+        .unwrap();
+    id
+}
+fn linked(store: &FileTransactions) -> Option<String> {
+    store
+        .read(&TargetFile::SkillLink {
+            name: "demo".into(),
+        })
+        .unwrap()
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn link_swap_failure_after_removal_rolls_back_to_the_old_link() {
+    let f = Fixture::new();
+    let store = f.store();
+    let (a, b) = (snapshot(&store), snapshot(&store));
+    let first = store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    assert_eq!(f.bytes("claude/skills/demo/SKILL.md"), a.as_bytes());
+    // Simulates a failed create after the old link was removed.
+    let result = store.apply_with(vec![link("demo", Some(&a), Some(&b))], |_| {
+        skill_link::remove(&f.0.join("claude/skills/demo")).unwrap();
+        Err(TransactionError::Unavailable)
+    });
+    assert_eq!(result.err(), Some(TransactionError::Unavailable));
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    assert!(store.pending().unwrap().is_none());
+    store.undo(&first.id).unwrap();
+    assert_eq!(linked(&store), None);
+    assert!(f
+        .0
+        .join("seiri/active")
+        .join(&a)
+        .join("skills/demo/SKILL.md")
+        .is_file());
+}
+
+#[test]
+fn a_foreign_skill_folder_is_a_link_conflict_and_stays() {
+    let f = Fixture::new();
+    f.file("claude/skills/demo/SKILL.md", "mine");
+    let store = f.store();
+    let a = snapshot(&store);
+    let target = TargetFile::SkillLink {
+        name: "demo".into(),
+    };
+    assert_eq!(store.read(&target).err(), Some(TransactionError::Conflict));
+    assert!(store.apply(vec![link("demo", None, Some(&a))]).is_err());
+    assert_eq!(f.bytes("claude/skills/demo/SKILL.md"), b"mine");
+    assert!(store
+        .write_snapshot(&a, "demo", &[(vec!["x.md".into()], vec![])])
+        .is_err());
+}
+
+#[test]
+fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
+    let f = Fixture::new();
+    let store = f.store();
+    let a = snapshot(&store);
+    assert_eq!(
+        store.apply(vec![link("demo", None, Some("../x"))]).err(),
+        Some(TransactionError::Invalid)
+    );
+    let record = store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    let manifest = f.record_path(&record.id).join("manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("\"version\":3"));
+    fs::write(&manifest, text.replace("\"version\":3", "\"version\":2")).unwrap();
+    assert_eq!(
+        store.undo(&record.id).err(),
+        Some(TransactionError::Invalid)
+    );
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+}

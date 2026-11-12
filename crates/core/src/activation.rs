@@ -1,5 +1,6 @@
 //! Read-only Claude activation comparisons. No keyring or mutation authority.
 use crate::{
+    activation_apply::SkillLinks,
     library::{collect_skill, Kind, LibraryError, StagedEntry},
     profile_store::ProfileStore,
     profiles::{AgentId, Scope},
@@ -102,6 +103,8 @@ pub fn preview(
     let source = safe_fs::open_root(&seiri_root.join("library"));
     let target = safe_fs::open_root(claude_root);
     let mut budget = Budget::default();
+    // A Seiri skill link is compared with its snapshot, not followed in place.
+    let links = SkillLinks::new(seiri_root, claude_root);
     for (kind, names, folder) in [
         (Kind::Skill, &profile.skills, "skills"),
         (Kind::Agent, &profile.agents, "agents"),
@@ -113,18 +116,23 @@ pub fn preview(
             } else {
                 format!("{folder}/{name}.md")
             };
-            push_row(
-                &mut result,
-                compare(
-                    kind,
-                    name,
-                    &relative,
-                    &relative,
-                    &source,
-                    &target,
-                    &mut budget,
-                )?,
+            let snapshot = (kind == Kind::Skill)
+                .then(|| links.snapshot(name))
+                .flatten()
+                .map(|id| safe_fs::open_root(&seiri_root.join("active").join(id)));
+            let mut row = compare(
+                kind,
+                name,
+                &relative,
+                &relative,
+                &source,
+                snapshot.as_ref().unwrap_or(&target),
+                &mut budget,
             )?;
+            if snapshot.is_some() {
+                row.target = format!("~/.claude/{relative}/ (link)");
+            }
+            push_row(&mut result, row)?;
         }
     }
     if let Some(name) = &profile.instructions {

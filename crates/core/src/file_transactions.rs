@@ -2,6 +2,7 @@
 use crate::{
     profile_store::{unique_id, validate_name},
     safe_fs,
+    skill_link::{self, LinkState},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -32,6 +33,10 @@ pub enum TargetFile {
         name: String,
         components: Vec<String>,
     },
+    /// `skills/<name>` as a Seiri link to a snapshot. Entry bytes are the snapshot id.
+    SkillLink {
+        name: String,
+    },
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -44,6 +49,10 @@ impl TargetFile {
             Self::Instructions => PathBuf::from("CLAUDE.md"),
             Self::Agent { name } => named("agents", name)?,
             Self::Command { name } => named("commands", name)?,
+            Self::SkillLink { name } => {
+                validate_name(name).map_err(|_| TransactionError::Invalid)?;
+                Path::new("skills").join(name)
+            }
             Self::Skill { name, components } => {
                 validate_name(name).map_err(|_| TransactionError::Invalid)?;
                 if components.is_empty() || components.len() > 8 {
@@ -70,6 +79,7 @@ impl TargetFile {
     fn limit(&self) -> usize {
         match self {
             Self::ActivationState => MAX_MANIFEST,
+            Self::SkillLink { .. } => 80,
             Self::Skill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
@@ -160,12 +170,17 @@ struct Pending {
 pub struct FileTransactions {
     seiri: Dir,
     claude: Dir,
+    /// Absolute paths for the link API, which has no directory-handle variant.
+    active: PathBuf,
+    skills: PathBuf,
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
         Ok(Self {
             seiri: safe_fs::open_root(seiri_root).map_err(unavailable)?,
             claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
+            active: plain(seiri_root).join("active"),
+            skills: claude_root.join("skills"),
         })
     }
 
@@ -213,7 +228,7 @@ impl FileTransactions {
         let before = child(&record, "before", true)?;
         let after = child(&record, "after", true)?;
         let manifest = Manifest {
-            version: 2,
+            version: 3,
             id: id.clone(),
             entries: changes
                 .iter()
@@ -411,6 +426,9 @@ impl FileTransactions {
         Ok(())
     }
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
+        if let TargetFile::SkillLink { name } = target {
+            return self.read_link(name);
+        }
         let root = if *target == TargetFile::ActivationState {
             &self.seiri
         } else {
@@ -423,6 +441,9 @@ impl FileTransactions {
         }
     }
     fn write(&self, target: &TargetFile, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
+        if let TargetFile::SkillLink { name } = target {
+            return self.write_link(name, bytes);
+        }
         let path = target.path()?;
         let root = if *target == TargetFile::ActivationState {
             &self.seiri
@@ -450,11 +471,108 @@ impl FileTransactions {
             },
         }
     }
+    fn read_link(&self, name: &str) -> Result<Option<Vec<u8>>, TransactionError> {
+        validate_name(name).map_err(|_| TransactionError::Invalid)?;
+        match self.claude.open_dir_nofollow("skills") {
+            Ok(dir) => {
+                drop(safe_fs::checked_directory(dir).map_err(|_| TransactionError::Invalid)?)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(TransactionError::Invalid),
+        }
+        match skill_link::inspect(&self.skills.join(name)).map_err(unavailable)? {
+            LinkState::Missing => Ok(None),
+            LinkState::Other => Err(TransactionError::Conflict),
+            LinkState::Link(target) => self
+                .linked_id(&target, name)
+                .map(|id| Some(id.into_bytes()))
+                .ok_or(TransactionError::Conflict),
+        }
+    }
+    /// The snapshot id when `target` is `<active>/<id>/skills/<name>`.
+    fn linked_id(&self, target: &Path, name: &str) -> Option<String> {
+        let rest = plain(target).strip_prefix(&self.active).ok()?.to_owned();
+        let parts = rest
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()?;
+        match parts.as_slice() {
+            [id, "skills", linked] if valid_id(id) && *linked == name => Some((*id).to_owned()),
+            _ => None,
+        }
+    }
+    fn write_link(&self, name: &str, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
+        let id = bytes
+            .map(|bytes| snapshot_id(bytes).ok_or(TransactionError::Invalid))
+            .transpose()?;
+        let snapshot = Path::new("skills").join(name);
+        if let Some(id) = id {
+            // The snapshot must exist as a real folder before the old link goes.
+            safe_fs::open_dir(&self.seiri, &Path::new("active").join(id).join(&snapshot))
+                .map_err(unavailable)?;
+        }
+        drop(child(&self.claude, "skills", id.is_some())?);
+        let link = self.skills.join(name);
+        match skill_link::inspect(&link).map_err(unavailable)? {
+            // Callers check the current link against the plan before each write.
+            LinkState::Link(_) => skill_link::remove(&link).map_err(unavailable)?,
+            LinkState::Missing => {}
+            LinkState::Other => return Err(TransactionError::Conflict),
+        }
+        if let Some(id) = id {
+            skill_link::create(&self.active.join(id).join(&snapshot), &link)
+                .map_err(unavailable)?;
+        }
+        Ok(())
+    }
+    /// Writes a new read-only skill snapshot below `~/.seiri/active/<id>/skills/<name>/`.
+    pub(crate) fn write_snapshot(
+        &self,
+        id: &str,
+        name: &str,
+        files: &[(Vec<String>, Vec<u8>)],
+    ) -> Result<(), TransactionError> {
+        if !valid_id(id) || files.is_empty() {
+            return Err(TransactionError::Invalid);
+        }
+        let mut paths = Vec::new();
+        for (components, bytes) in files {
+            let target = TargetFile::Skill {
+                name: name.to_owned(),
+                components: components.clone(),
+            };
+            paths.push(target.path()?);
+            if bytes.len() > target.limit() {
+                return Err(TransactionError::Limit);
+            }
+        }
+        validate_paths(&paths)?;
+        let skills = child(
+            &child(&child(&self.seiri, "active", true)?, id, true)?,
+            "skills",
+            true,
+        )?;
+        // Exclusive: an existing snapshot is never overwritten.
+        skills.create_dir(name).map_err(unavailable)?;
+        let root = child(&skills, name, false)?;
+        for (components, bytes) in files {
+            let (file, folders) = components.split_last().ok_or(TransactionError::Invalid)?;
+            let mut dir = root.try_clone().map_err(unavailable)?;
+            for folder in folders {
+                dir = child(&dir, folder, true)?;
+            }
+            publish(&dir, file, bytes)?;
+            let mut permissions = dir.metadata(file).map_err(unavailable)?.permissions();
+            permissions.set_readonly(true);
+            dir.set_permissions(file, permissions)
+                .map_err(unavailable)?;
+        }
+        Ok(())
+    }
     fn rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
         // Check all targets before any restoration; unknown edits must not be overwritten.
         for change in changes {
-            let current = self.read(&change.target)?;
-            if current != change.expected && current != change.replacement {
+            if !known(change, &self.read(&change.target)?) {
                 return Err(TransactionError::Conflict);
             }
         }
@@ -463,7 +581,7 @@ impl FileTransactions {
             if current == change.expected {
                 continue;
             }
-            if current != change.replacement {
+            if !known(change, &current) {
                 return Err(TransactionError::Conflict);
             }
             self.write(&change.target, change.expected.as_deref())?;
@@ -507,7 +625,7 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1 | 2)
+        if !matches!(manifest.version, 1..=3)
             || manifest.id != id
             || manifest.entries.is_empty()
             || manifest.entries.len() > MAX_FILES
@@ -517,7 +635,9 @@ impl FileTransactions {
         let mut total = 0usize;
         let mut targets = Vec::new();
         for entry in &manifest.entries {
-            if manifest.version == 1 && entry.target == TargetFile::ActivationState {
+            if (manifest.version == 1 && entry.target == TargetFile::ActivationState)
+                || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
+            {
                 return Err(TransactionError::Invalid);
             }
             targets.push(entry.target.path()?);
@@ -584,6 +704,32 @@ impl TransactionArchive {
     }
 }
 
+/// A rollback may restore the recorded before or after value. A link swap removes the
+/// old link before it creates the new one, so an absent link is also a Seiri state.
+fn known(change: &FileChange, current: &Option<Vec<u8>>) -> bool {
+    *current == change.expected
+        || *current == change.replacement
+        || (current.is_none() && matches!(change.target, TargetFile::SkillLink { .. }))
+}
+fn snapshot_id(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok().filter(|id| valid_id(id))
+}
+/// Strips the Windows verbatim prefix, which junction targets never carry.
+fn plain(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut parts = path.components();
+        if let Some(Component::Prefix(prefix)) = parts.next() {
+            if let Prefix::VerbatimDisk(disk) = prefix.kind() {
+                let mut plain = PathBuf::from(format!("{}:\\", char::from(disk)));
+                plain.extend(parts.filter(|part| !matches!(part, Component::RootDir)));
+                return plain;
+            }
+        }
+    }
+    path.to_owned()
+}
 pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= 80
         && id.split('-').count() == 3
@@ -610,6 +756,10 @@ pub(crate) fn validate_changes(changes: &[FileChange]) -> Result<(), Transaction
             .into_iter()
             .flatten()
         {
+            if matches!(change.target, TargetFile::SkillLink { .. }) && snapshot_id(bytes).is_none()
+            {
+                return Err(TransactionError::Invalid);
+            }
             if bytes.len() > change.target.limit() {
                 return Err(TransactionError::Limit);
             }

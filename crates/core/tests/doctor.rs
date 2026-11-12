@@ -199,3 +199,19 @@ fn reports_a_broken_link_but_not_a_working_one() {
         vec![(Severity::Error, Rule::BrokenLink, "skills/broken")]
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn reports_a_broken_junction_but_not_a_working_one() {
+    let f = Fixture::new();
+    f.file("target/SKILL.md", "---\nname: t\n---\n");
+    f.file("gone/SKILL.md", "---\nname: g\n---\n");
+    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
+    junction::create(f.0.join("target"), f.0.join("claude/skills/works")).unwrap();
+    junction::create(f.0.join("gone"), f.0.join("claude/skills/broken")).unwrap();
+    fs::remove_dir_all(f.0.join("gone")).unwrap();
+    assert_eq!(
+        rules(&f.run()),
+        vec![(Severity::Error, Rule::BrokenLink, "skills/broken")]
+    );
+}

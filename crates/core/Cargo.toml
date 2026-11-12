@@ -21,6 +21,7 @@ zeroize = "1"
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+junction = "2.1.0"
 windows-native-keyring-store = "=0.5.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

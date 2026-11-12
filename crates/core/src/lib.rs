@@ -9,3 +9,4 @@ pub mod mcp;
 pub mod profile_store;
 pub mod profiles;
 mod safe_fs;
+pub mod token_estimate;

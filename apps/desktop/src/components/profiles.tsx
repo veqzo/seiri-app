@@ -23,7 +23,7 @@ function EstimateFacts({ state }: { state: EstimateState }) {
       <br />
       <span>{formatTokens(onCall)} when skills are called</span>
       <br />
-      <span>Uncalibrated: 4 characters per token.</span>
+      <span>Calibrated on two small fixtures: 3 characters per token.</span>
       {mcpServers > 0 && (
         <>
           <br />

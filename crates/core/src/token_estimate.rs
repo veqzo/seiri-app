@@ -5,8 +5,10 @@ use crate::{
     profiles::ProfileSummary,
 };
 
-/// Characters per token. Uncalibrated until the P1 benchmark records a ratio.
-const CHARS_PER_TOKEN: usize = 4;
+/// Characters per token. Calibrated on the two synthetic fixture profiles in
+/// `bench/fixtures/token` against Claude Code 2.1.322 `/context` (2026-11-12).
+/// Short English Markdown only; widen the sample before trusting other content.
+const CHARS_PER_TOKEN: usize = 3;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TokenEstimate {
@@ -105,7 +107,7 @@ mod tests {
 
     #[test]
     fn tokens_round_up() {
-        assert_eq!((tokens(0), tokens(1), tokens(4), tokens(5)), (0, 1, 1, 2));
+        assert_eq!((tokens(0), tokens(1), tokens(3), tokens(4)), (0, 1, 1, 2));
     }
 }
 
@@ -153,5 +155,74 @@ mod store_tests {
         assert_eq!(got.on_call, tokens(59));
         assert_eq!(got.mcp_servers, 1);
         assert_eq!(got.missing, vec![(Kind::Skill, "gone".to_string())]);
+    }
+
+    #[test]
+    fn fixture_profiles_match_the_recorded_benchmark_within_ten_percent() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+        let report: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(bench.join("results/token-2026-11-12.json")).unwrap(),
+        )
+        .unwrap();
+        for (variant, skills, agents) in [
+            ("lean", vec!["commit-notes"], vec![]),
+            (
+                "all-on",
+                vec!["commit-notes", "review-checklist"],
+                vec!["fixture-reviewer"],
+            ),
+        ] {
+            let measured = report["variants"][variant]["profile_tokens"]
+                .as_u64()
+                .unwrap() as f64;
+            let fixture = bench.join("fixtures/token").join(variant);
+            let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "seiri-estimate-{}",
+                crate::profile_store::unique_id()
+            ));
+            fs::create_dir(&base).unwrap();
+            let root = Root(base);
+            let library = root.0.join("library");
+            fs::create_dir_all(library.join("instructions")).unwrap();
+            fs::copy(
+                fixture.join("CLAUDE.md"),
+                library.join("instructions/main.md"),
+            )
+            .unwrap();
+            for name in &skills {
+                let dir = library.join("skills").join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::copy(
+                    fixture.join("skills").join(name).join("SKILL.md"),
+                    dir.join("SKILL.md"),
+                )
+                .unwrap();
+            }
+            fs::create_dir_all(library.join("agents")).unwrap();
+            for name in &agents {
+                let file = format!("{name}.md");
+                fs::copy(
+                    fixture.join("agents").join(&file),
+                    library.join("agents").join(&file),
+                )
+                .unwrap();
+            }
+            let mut doc = ProfileDocument::create("p", Scope::Global, &[AgentId::Claude]).unwrap();
+            doc.set_references(&ProfileReferences {
+                skills: skills.iter().map(|s| s.to_string()).collect(),
+                agents: agents.iter().map(|s| s.to_string()).collect(),
+                instructions: Some("main".into()),
+                ..ProfileReferences::default()
+            })
+            .unwrap();
+            let got = estimate(&LibraryStore::new(root.0.clone()), doc.summary()).unwrap();
+            assert!(got.missing.is_empty(), "{variant}: {:?}", got.missing);
+            let deviation = (got.startup as f64 - measured).abs() / measured;
+            assert!(
+                deviation <= 0.10,
+                "{variant}: estimate {} vs measured {measured}",
+                got.startup
+            );
+        }
     }
 }

@@ -54,6 +54,7 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-duplicate-profile",
     "allow-load-profile-references",
     "allow-save-profile-references",
+    "allow-estimate-profile-tokens",
     "allow-list-library",
     "allow-preview-library-item",
     "allow-import-claude-library",

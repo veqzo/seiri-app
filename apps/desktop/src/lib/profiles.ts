@@ -104,6 +104,45 @@ export function useProfiles() {
   };
 }
 
+export interface TokenEstimate {
+  startup: number;
+  onCall: number;
+  mcpServers: number;
+  missing: number;
+}
+export type EstimateState =
+  | { status: "loading" }
+  | { status: "ready"; estimate: TokenEstimate }
+  | { status: "failed" };
+
+export function useTokenEstimate(profile: ProfileSummary | null): EstimateState {
+  const [state, setState] = useState<{ key: string; value: EstimateState } | null>(null);
+  const name = profile?.name;
+  const key = profile
+    ? [profile.name, profile.skills, profile.agents, profile.commands, profile.mcp, profile.instructions].join("|")
+    : "";
+  useEffect(() => {
+    if (!name) return;
+    let cancelled = false;
+    invoke<TokenEstimate>("estimate_profile_tokens", { name })
+      .then((estimate) => {
+        if (!cancelled) setState({ key, value: { status: "ready", estimate } });
+      })
+      .catch(() => {
+        if (!cancelled) setState({ key, value: { status: "failed" } });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [name, key]);
+  return state?.key === key ? state.value : { status: "loading" };
+}
+
+/** Approximate count, always shown with the "≈" prefix. */
+export function formatTokens(count: number): string {
+  return `≈ ${count.toLocaleString("en-US")} tokens`;
+}
+
 // Native errors use fixed messages. Do not render parser snippets or arbitrary JS errors.
 export function storageError(error: unknown): string {
   return typeof error === "string"

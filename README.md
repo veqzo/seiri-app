@@ -3,7 +3,7 @@
 **TL;DR**
 - Pre-alpha: the P0 desktop shell has an empty profile screen and an appearance control.
 - Build the app from this repository alone. The documentation repository is not a build dependency.
-- The core has an explicit, metadata-only Claude Code inventory. Profile import, token estimates and sync are not implemented yet.
+- The core has an explicit, metadata-only Claude Code inventory. Profiles show an uncalibrated token estimate. Sync is not implemented yet.
 
 ## Run the foundation
 

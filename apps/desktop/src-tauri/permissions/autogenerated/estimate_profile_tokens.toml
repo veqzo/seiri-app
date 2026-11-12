@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-estimate-profile-tokens"
+description = "Enables the estimate_profile_tokens command without any pre-configured scope."
+commands.allow = ["estimate_profile_tokens"]
+
+[[permission]]
+identifier = "deny-estimate-profile-tokens"
+description = "Denies the estimate_profile_tokens command without any pre-configured scope."
+commands.deny = ["estimate_profile_tokens"]

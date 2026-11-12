@@ -263,7 +263,7 @@ export function ProfileEditor({
         <aside className="editor-summary" aria-label="Selection summary">
           <h3>Selection</h3>
           <p aria-live="polite">{total} items selected</p>
-          <p className="profile-notice">Token estimate is not available yet.</p>
+          <p className="profile-notice">The token estimate (≈) for the saved profile appears in the profile view.</p>
           <p className="profile-notice">
             Settings and target agents stay unchanged. A backup is created
             before saving.

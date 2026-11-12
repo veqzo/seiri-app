@@ -7,6 +7,7 @@ fn main() {
             "duplicate_profile",
             "load_profile_references",
             "save_profile_references",
+            "estimate_profile_tokens",
             "list_library",
             "preview_library_item",
             "import_claude_library",

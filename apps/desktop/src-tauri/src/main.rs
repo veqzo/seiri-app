@@ -40,6 +40,7 @@ fn main() {
             profiles::duplicate_profile,
             profiles::load_profile_references,
             profiles::save_profile_references,
+            profiles::estimate_profile_tokens,
             activation::preview_profile_activation,
             activation::apply_profile_activation,
             activation::undo_profile_activation,

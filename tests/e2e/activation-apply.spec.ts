@@ -17,6 +17,7 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
     root.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
       if (command === "list_profiles") return { profiles: [{ name: "backend", scope: "global", targets: ["claude"], commands: 1, skills: 0, agents: 0, mcp: 0, instructions: 0 }], skipped: 0 };
       if (command === "list_library") return { items: [], rejected: 0 };
+      if (command === "estimate_profile_tokens") return { startup: 1234, onCall: 5678, mcpServers: 1, missing: 0 };
       if (command === "preview_profile_activation") {
         calls += 1;
         if (mode === "refresh-failure" && active) throw "The saved profile is unavailable. Close the preview and reload profiles.";

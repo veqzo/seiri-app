@@ -66,6 +66,8 @@ async function desktop(
           }
           return { profiles, skipped: options.skipped ?? 0 };
         }
+        if (command === "estimate_profile_tokens")
+          return { startup: 1234, onCall: 5678, mcpServers: 1, missing: 0 };
         if (options.failSave)
           throw "Profile storage is unavailable. Check folder permissions and free disk space, then retry.";
         const name = command === "create_profile" ? args.name : args.newName;
@@ -146,6 +148,8 @@ test("create, duplicate and rename update sidebar and survive UI reload", async 
     page.getByRole("heading", { name: "web", exact: true }),
   ).toBeVisible();
   await expect(page.getByText("Token estimate", { exact: true })).toBeVisible();
+  await expect(page.getByText("≈ 1,234 tokens at session start")).toBeVisible();
+  await expect(page.getByText("≈ 5,678 tokens when skills are called")).toBeVisible();
 });
 
 test("collision keeps the form and original selection; Escape restores focus", async ({

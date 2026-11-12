@@ -5,10 +5,40 @@ import { ProfileEditor } from "@/components/profile-editor";
 import { ActivationPreview } from "@/components/activation-preview";
 import type { LibraryModel } from "@/lib/library";
 import {
+  formatTokens,
   storageError,
+  useTokenEstimate,
+  type EstimateState,
   type ProfileAction,
   type ProfilesModel,
 } from "@/lib/profiles";
+
+function EstimateFacts({ state }: { state: EstimateState }) {
+  if (state.status === "loading") return <dd>Calculating…</dd>;
+  if (state.status === "failed") return <dd>Not available. Reload profiles to retry.</dd>;
+  const { startup, onCall, mcpServers, missing } = state.estimate;
+  return (
+    <dd>
+      <span>{formatTokens(startup)} at session start</span>
+      <br />
+      <span>{formatTokens(onCall)} when skills are called</span>
+      <br />
+      <span>Uncalibrated: 4 characters per token.</span>
+      {mcpServers > 0 && (
+        <>
+          <br />
+          <span>MCP tool schemas are not counted.</span>
+        </>
+      )}
+      {missing > 0 && (
+        <>
+          <br />
+          <span>{missing} selected {missing === 1 ? "item is" : "items are"} missing from the library.</span>
+        </>
+      )}
+    </dd>
+  );
+}
 
 export function Profiles({
   model,
@@ -34,6 +64,7 @@ export function Profiles({
   const nameInput = useRef<HTMLInputElement>(null);
   const restoreFocus = useRef(false);
   const { selected, loading, saving, available, loadError } = model;
+  const estimate = useTokenEstimate(available ? selected : null);
   const busy = loading || saving;
 
   useLayoutEffect(() => {
@@ -338,7 +369,7 @@ export function Profiles({
               </div>
               <div>
                 <dt>Token estimate</dt>
-                <dd>Not available yet</dd>
+                <EstimateFacts state={estimate} />
               </div>
             </dl>
             <p className="profile-notice">

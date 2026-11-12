@@ -18,6 +18,7 @@ async function desktop(page: Page, mode: "normal" | "retry" | "empty" | "slow" =
     root.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
       if (command === "list_profiles") return { profiles: [summary], skipped: 0 };
       if (command === "list_library") return { items: [], rejected: 0 };
+      if (command === "estimate_profile_tokens") return { startup: 1234, onCall: 5678, mcpServers: 1, missing: 0 };
       if (command !== "preview_profile_activation") throw new Error(`Unexpected mutation or command: ${command}`);
       if (Object.keys(args).join() !== "name" || args.name !== "backend") throw new Error("Unexpected IPC arguments");
       root.previewCalls += 1;

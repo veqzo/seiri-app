@@ -113,6 +113,34 @@ pub async fn load_profile_references(
     .await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Estimate {
+    startup: usize,
+    on_call: usize,
+    mcp_servers: usize,
+    missing: usize,
+}
+
+#[tauri::command]
+pub async fn estimate_profile_tokens(
+    state: tauri::State<'_, ProfileState>,
+    name: String,
+) -> Result<Estimate, String> {
+    run(&state, move |store| {
+        let document = store.load(&name).map_err(|error| error.to_string())?;
+        seiri_core::token_estimate::estimate(&store.library(), document.summary())
+            .map(|estimate| Estimate {
+                startup: estimate.startup,
+                on_call: estimate.on_call,
+                mcp_servers: estimate.mcp_servers,
+                missing: estimate.missing.len(),
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn save_profile_references(
     state: tauri::State<'_, ProfileState>,

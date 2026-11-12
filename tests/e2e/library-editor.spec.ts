@@ -90,6 +90,8 @@ async function desktop(
         invoke: async (command, args) => {
           if (command === "list_profiles")
             return { profiles: [summary()], skipped: 0 };
+          if (command === "estimate_profile_tokens")
+            return { startup: 1234, onCall: 5678, mcpServers: 1, missing: 0 };
           if (command === "list_library")
             return {
               items: [

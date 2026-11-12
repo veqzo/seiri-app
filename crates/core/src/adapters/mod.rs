@@ -9,6 +9,7 @@ pub use claude_code_adapter::ClaudeCodeAdapter;
 
 use crate::activation::{self, PreviewError};
 use crate::activation_apply::{ActivationError, Draft, PreparedActivation};
+use crate::doctor;
 use crate::file_transactions::TransactionRecord;
 use crate::profile_store::ProfileStore;
 use crate::profiles::AgentId;
@@ -108,4 +109,7 @@ pub trait Adapter {
 
     /// Finish an interrupted transaction from its journal.
     fn recover(&self, acknowledged: bool) -> Result<(), ActivationError>;
+
+    /// Read-only checks of the agent folder and the saved profiles.
+    fn doctor(&self, store: &ProfileStore, search_path: Option<&OsStr>) -> doctor::Report;
 }

@@ -3,6 +3,7 @@
 pub mod activation;
 pub mod activation_apply;
 pub mod adapters;
+pub mod doctor;
 pub mod file_transactions;
 pub mod library;
 pub mod mcp;

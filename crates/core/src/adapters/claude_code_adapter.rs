@@ -5,6 +5,7 @@ use super::claude_code::{ClaudeCodeInventory, InvalidRoot};
 use super::{Adapter, Detection, Inventory, Plan};
 use crate::activation::{self, PreviewError, Status};
 use crate::activation_apply::{self, ActivationError, PreparedActivation};
+use crate::doctor;
 use crate::file_transactions::TransactionRecord;
 use crate::profile_store::ProfileStore;
 use crate::profiles::AgentId;
@@ -92,6 +93,11 @@ impl Adapter for ClaudeCodeAdapter {
 
     fn recover(&self, acknowledged: bool) -> Result<(), ActivationError> {
         activation_apply::recover(&self.seiri, &self.claude, acknowledged)
+    }
+
+    fn doctor(&self, store: &ProfileStore, search_path: Option<&OsStr>) -> doctor::Report {
+        let inventory = self.inventory.scan();
+        doctor::claude(&self.claude, store, &self.detect(search_path), &inventory)
     }
 }
 

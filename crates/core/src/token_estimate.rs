@@ -22,7 +22,7 @@ pub struct TokenEstimate {
     pub missing: Vec<(Kind, String)>,
 }
 
-fn tokens(chars: usize) -> usize {
+pub(crate) fn tokens(chars: usize) -> usize {
     chars.div_ceil(CHARS_PER_TOKEN)
 }
 

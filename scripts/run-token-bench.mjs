@@ -10,6 +10,7 @@ import {
   memoryFileLeaks,
   parseContextReport,
   parseProfileItems,
+  seiriDelta,
 } from "./token-benchmark.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -37,9 +38,55 @@ function run(args, cwd) {
   });
 }
 
-async function place(variant) {
+function cargoPlace(fixture, seiriRoot) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "cargo",
+      [
+        "run",
+        "--quiet",
+        "--locked",
+        "-p",
+        "seiri-core",
+        "--example",
+        "place_fixture",
+        "--",
+        fixture,
+        seiriRoot,
+        configDir,
+      ],
+      { cwd: root, stdio: ["ignore", "inherit", "inherit"] },
+    );
+    child.on("error", reject);
+    child.on("close", (code) =>
+      code === 0
+        ? resolve()
+        : reject(new Error(`place_fixture exited ${code}`)),
+    );
+  });
+}
+
+async function clearOwned() {
   for (const name of owned)
     await rm(join(configDir, name), { recursive: true, force: true });
+}
+
+// The same files, activated through Seiri's own activation path (P1-AC8).
+async function placeBySeiri(variant) {
+  await clearOwned();
+  const seiriRoot = await mkdtemp(join(tmpdir(), "seiri-token-bench-root-"));
+  try {
+    await cargoPlace(
+      join(root, "bench", "fixtures", "token", variant),
+      seiriRoot,
+    );
+  } finally {
+    await rm(seiriRoot, { recursive: true, force: true });
+  }
+}
+
+async function place(variant) {
+  await clearOwned();
   await cp(join(root, "bench", "fixtures", "token", variant), configDir, {
     recursive: true,
   });
@@ -55,8 +102,12 @@ const project = await mkdtemp(join(projectBase, "seiri-token-bench-"));
 const results = {};
 try {
   const version = (await run(["--version"], project)).trim();
-  for (const variant of variants) {
-    await place(variant);
+  const placements = [
+    ...variants.map((v) => [v, () => place(v)]),
+    ...variants.map((v) => [`${v}-seiri`, () => placeBySeiri(v)]),
+  ];
+  for (const [variant, placeVariant] of placements) {
+    await placeVariant();
     const text = await run(["-p", "/context"], project);
     if (/not logged in|\/login/i.test(text))
       throw new Error(
@@ -94,6 +145,19 @@ try {
         agent: "claude-code",
         agent_version: version,
         variants: results,
+        seiri_delta: Object.fromEntries(
+          variants.map((v) => [
+            v,
+            seiriDelta(results[v], results[`${v}-seiri`]),
+          ]),
+        ),
+        categories_equal: Object.fromEntries(
+          variants.map((v) => [
+            v,
+            JSON.stringify(results[v].categories) ===
+              JSON.stringify(results[`${v}-seiri`].categories),
+          ]),
+        ),
         lean_below_all_on:
           results.lean.profile_tokens < results["all-on"].profile_tokens,
       },

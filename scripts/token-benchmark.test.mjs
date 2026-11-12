@@ -107,3 +107,10 @@ test("profile items count only user-sourced memory, skills and agents", () => {
     total: 63,
   });
 });
+
+test("exact item totals decide the Seiri delta when categories round equal", () => {
+  const rounded = parseContextReport(table(["Skills", 2100]));
+  const hand = { ...rounded, items: { total: 36 } };
+  assert.equal(seiriDelta(hand, { ...rounded, items: { total: 36 } }), 0);
+  assert.equal(seiriDelta(hand, { ...rounded, items: { total: 40 } }), 4);
+});

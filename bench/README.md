@@ -48,7 +48,9 @@ The runner places the synthetic fixtures in `bench/fixtures/token/` (`lean`, `al
 - The project folder must not sit under the home directory: Claude loads the `CLAUDE.md` and `.claude/` rules of every parent folder. The runner uses the drive root when the temp folder is under home, and fails the run when any memory file comes from outside the bench folders.
 - The `/context` layout is verified for Claude Code 2.1.322 only. The parser fails closed on other layouts.
 
-Not covered yet: the Seiri-placed versus hand-placed comparison (P1-AC8, needs the activation path or the PTY terminal) and the comparison with the in-app estimate (P1-AC7).
+For every fixture the runner also measures a **Seiri-placed** variant (`lean-seiri`, `all-on-seiri`): `cargo run -p seiri-core --example place_fixture` activates the same files through the normal activation path into the isolated config folder. The report records `seiri_delta` (profile tokens, Seiri-placed minus hand-placed) and `categories_equal`. The core test `startup_equivalence` additionally requires a byte-identical file tree for both fixtures.
+
+Not covered: a session started inside the app terminal (P5-AC2 and the terminal variant of TB-2) and settings or MCP activation, which are not implemented yet. The comparison with the in-app estimate is in the core unit tests.
 
 ## Other benchmarks
 

@@ -61,6 +61,8 @@ const fixedBase = new Set([
 ]);
 
 export function profileTokens(report) {
+  // Exact per-item totals win over the rounded category table when present.
+  if (report.items) return report.items.total;
   return Object.entries(report.categories)
     .filter(([label]) => !fixedBase.has(label))
     .reduce((sum, [, value]) => sum + value, 0);

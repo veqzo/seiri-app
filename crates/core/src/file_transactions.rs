@@ -472,39 +472,7 @@ impl FileTransactions {
     }
 
     fn lock(&self) -> Result<std::fs::File, TransactionError> {
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(true)
-            .follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options.mode(0o600);
-            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-        }
-        let file = self
-            .seiri
-            .open_with("activation.lock", &options)
-            .map_err(unavailable)?;
-        let metadata = file.metadata().map_err(unavailable)?;
-        if !metadata.is_file()
-            || metadata.is_symlink()
-            || cap_fs_ext::MetadataExt::nlink(&metadata) != 1
-        {
-            return Err(TransactionError::Invalid);
-        }
-        #[cfg(windows)]
-        {
-            use cap_std::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
-                return Err(TransactionError::Invalid);
-            }
-        }
-        let file = file.into_std();
-        fs4::FileExt::try_lock(&file).map_err(|_| TransactionError::RecoveryRequired)?;
-        Ok(file)
+        lock_seiri(&self.seiri)
     }
     fn clear_pending(&self) -> Result<(), TransactionError> {
         self.seiri
@@ -1029,4 +997,40 @@ fn atomic_file_guarded(
     })();
     let _ = dir.remove_file(&temporary);
     result
+}
+
+/// The OS lock on `activation.lock` that serializes every activation and project-store change.
+pub(crate) fn lock_seiri(seiri: &Dir) -> Result<std::fs::File, TransactionError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = seiri
+        .open_with("activation.lock", &options)
+        .map_err(unavailable)?;
+    let metadata = file.metadata().map_err(unavailable)?;
+    if !metadata.is_file()
+        || metadata.is_symlink()
+        || cap_fs_ext::MetadataExt::nlink(&metadata) != 1
+    {
+        return Err(TransactionError::Invalid);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(TransactionError::Invalid);
+        }
+    }
+    let file = file.into_std();
+    fs4::FileExt::try_lock(&file).map_err(|_| TransactionError::RecoveryRequired)?;
+    Ok(file)
 }

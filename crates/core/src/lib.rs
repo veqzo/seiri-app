@@ -12,6 +12,7 @@ pub mod mcp;
 mod mcp_overlay;
 pub mod profile_store;
 pub mod profiles;
+pub mod project_store;
 mod safe_fs;
 pub mod session_detect;
 pub mod settings_overlay;

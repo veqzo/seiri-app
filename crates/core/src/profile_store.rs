@@ -1,4 +1,4 @@
-//! Local global profiles only. No agent paths, secrets or activation.
+//! Local global and project profiles. No agent paths, secrets or activation.
 use crate::library::{Kind, LibraryStore};
 use crate::profiles::{
     AgentId, ProfileDocument, ProfileReferences, ProfileSummary, Scope, MAX_PROFILE_BYTES,
@@ -22,6 +22,10 @@ pub enum StoreError {
     Io,
     RecoveryRequired,
     Conflict,
+    ProtectedFolder,
+    ProjectRegistered,
+    ProjectActive,
+    Busy,
 }
 
 impl std::fmt::Display for StoreError {
@@ -36,6 +40,10 @@ impl std::fmt::Display for StoreError {
             Self::Io => "Profile storage is unavailable. Check folder permissions and free disk space, then retry.",
             Self::RecoveryRequired => "The rename could not be rolled back. Check both profile names and the local backup before retrying.",
             Self::Conflict => "The profile changed on disk. Cancel and reopen the editor before saving.",
+            Self::ProtectedFolder => "This folder cannot be a project. Choose a project folder outside the home, Claude and Seiri folders.",
+            Self::ProjectRegistered => "This folder is already a registered project.",
+            Self::ProjectActive => "A project profile is active in this project. Deactivate it first.",
+            Self::Busy => "Another activation is running. Retry when it has finished.",
         })
     }
 }
@@ -51,12 +59,33 @@ pub struct ProfileListing {
 
 pub struct ProfileStore {
     root: PathBuf,
+    /// Folder of the profile files below `root`; `None` for global profiles.
+    project: Option<String>,
 }
 
 impl ProfileStore {
     /// Caller supplies a trusted Seiri root, not an IPC path.
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            project: None,
+        }
+    }
+
+    /// Profiles of one registered project. The caller checks the registration.
+    pub(crate) fn project(root: PathBuf, id: &str) -> Self {
+        Self {
+            root,
+            project: Some(id.to_owned()),
+        }
+    }
+
+    fn scope(&self) -> Scope {
+        if self.project.is_some() {
+            Scope::Project
+        } else {
+            Scope::Global
+        }
     }
 
     pub fn library(&self) -> LibraryStore {
@@ -101,8 +130,7 @@ impl ProfileStore {
             return Ok(document.summary().clone());
         }
         let backups = self.directory("backups", true)?;
-        let backup = unique_directory(&backups)?.join("profiles");
-        fs::create_dir(&backup).map_err(io)?;
+        let backup = self.backup_directory(&unique_directory(&backups)?)?;
         publish(&backup.join(format!("{name}.toml")), original.as_bytes())?;
         let path = self.profile_path(name, false)?;
         if read_profile(&path)? != original {
@@ -119,10 +147,36 @@ impl ProfileStore {
         Ok(path)
     }
 
+    /// `<backup>/profiles/` or `<backup>/projects/<id>/profiles/`.
+    fn backup_directory(&self, backup: &Path) -> Result<PathBuf, StoreError> {
+        let mut path = backup.to_path_buf();
+        if let Some(id) = &self.project {
+            for part in ["projects", id.as_str()] {
+                path.push(part);
+                fs::create_dir(&path).map_err(io)?;
+            }
+        }
+        path.push("profiles");
+        fs::create_dir(&path).map_err(io)?;
+        Ok(path)
+    }
+
+    fn profiles_directory(&self, create: bool) -> Result<PathBuf, StoreError> {
+        let Some(id) = &self.project else {
+            return self.directory("profiles", create);
+        };
+        // The project folder must exist; only its `profiles` folder is created.
+        let project = self.directory("projects", false)?.join(id);
+        check_directory(&project, false)?;
+        let path = project.join("profiles");
+        check_directory(&path, create)?;
+        Ok(path)
+    }
+
     fn profile_path(&self, name: &str, create: bool) -> Result<PathBuf, StoreError> {
         validate_name(name)?;
         Ok(self
-            .directory("profiles", create)?
+            .profiles_directory(create)?
             .join(format!("{name}.toml")))
     }
 
@@ -130,7 +184,7 @@ impl ProfileStore {
         let path = self.profile_path(name, false)?;
         let source = read_profile(&path)?;
         let document = ProfileDocument::parse(&source).map_err(|_| StoreError::InvalidProfile)?;
-        if document.summary().scope != Scope::Global || document.summary().name != name {
+        if document.summary().scope != self.scope() || document.summary().name != name {
             return Err(StoreError::InvalidProfile);
         }
         Ok(document)
@@ -141,7 +195,7 @@ impl ProfileStore {
             profiles: Vec::new(),
             skipped: 0,
         };
-        let directory = match self.directory("profiles", false) {
+        let directory = match self.profiles_directory(false) {
             Ok(path) => path,
             Err(StoreError::NotFound) => return Ok(listing),
             Err(error) => return Err(error),
@@ -178,7 +232,7 @@ impl ProfileStore {
 
     pub fn create(&self, name: &str) -> Result<ProfileSummary, StoreError> {
         let path = self.profile_path(name, true)?;
-        let document = ProfileDocument::create(name, Scope::Global, &[AgentId::Claude])
+        let document = ProfileDocument::create(name, self.scope(), &[AgentId::Claude])
             .map_err(|_| StoreError::InvalidProfile)?;
         publish(&path, document.to_toml().as_bytes())?;
         Ok(document.summary().clone())
@@ -205,9 +259,7 @@ impl ProfileStore {
             .duplicate(new_name)
             .map_err(|_| StoreError::InvalidProfile)?;
         let backups = self.directory("backups", true)?;
-        let backup = unique_directory(&backups)?;
-        let backup_profiles = backup.join("profiles");
-        fs::create_dir(&backup_profiles).map_err(io)?;
+        let backup_profiles = self.backup_directory(&unique_directory(&backups)?)?;
         publish(
             &backup_profiles.join(format!("{name}.toml")),
             original.to_toml().as_bytes(),
@@ -243,7 +295,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -275,7 +327,7 @@ pub(crate) fn check_directory(path: &Path, create: bool) -> Result<(), StoreErro
     }
 }
 
-fn read_profile(path: &Path) -> Result<String, StoreError> {
+pub(crate) fn read_profile(path: &Path) -> Result<String, StoreError> {
     let meta = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             StoreError::NotFound
@@ -322,7 +374,7 @@ pub(crate) fn unique_id() -> String {
     )
 }
 
-fn unique_directory(parent: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn unique_directory(parent: &Path) -> Result<PathBuf, StoreError> {
     let path = parent.join(unique_id());
     fs::create_dir(&path).map_err(io)?;
     Ok(path)
@@ -356,7 +408,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     result
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let temporary = path.with_file_name(format!(".{}.tmp", unique_id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

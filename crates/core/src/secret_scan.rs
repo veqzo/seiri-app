@@ -14,11 +14,38 @@ const PREFIXES: [(&str, usize); 9] = [
     ("xoxp-", 10),
 ];
 
+/// Scans the raw bytes and, for text with a UTF-16 byte order mark, the decoded text.
+/// Base64 or split tokens are out of scope ([THREAT_MODEL.md] T10).
 pub(crate) fn contains_secret(bytes: &[u8]) -> bool {
+    matches(bytes) || utf16(bytes).is_some_and(|text| matches(text.as_bytes()))
+}
+
+fn matches(bytes: &[u8]) -> bool {
     private_key(bytes)
         || PREFIXES
             .iter()
             .any(|(prefix, body)| token(bytes, prefix.as_bytes(), *body))
+}
+
+fn utf16(bytes: &[u8]) -> Option<String> {
+    let little = match bytes.get(..2)? {
+        [0xFF, 0xFE] => true,
+        [0xFE, 0xFF] => false,
+        _ => return None,
+    };
+    let units = bytes[2..].chunks_exact(2).map(|pair| {
+        let pair = [pair[0], pair[1]];
+        if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    Some(
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 fn private_key(bytes: &[u8]) -> bool {
@@ -98,6 +125,23 @@ mod tests {
         assert!(contains_secret(aws.as_bytes()));
         let key = format!("-----BEGIN OPENSSH {}-----\nabc\n", "PRIVATE KEY");
         assert!(contains_secret(key.as_bytes()));
+    }
+
+    #[test]
+    fn utf16_text_with_a_byte_order_mark_is_decoded() {
+        let text = format!("key = {}", fake("ghp_", 36));
+        let mut little = vec![0xFF, 0xFE];
+        let mut big = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            little.extend(unit.to_le_bytes());
+            big.extend(unit.to_be_bytes());
+        }
+        assert!(contains_secret(&little) && contains_secret(&big));
+        let plain: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("plain notes".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert!(!contains_secret(&plain));
     }
 
     #[test]

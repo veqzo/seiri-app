@@ -257,6 +257,20 @@ pub(super) fn recover(seiri: &Path, claude: &Path, project: &str) -> Result<(), 
         .map_err(Into::into)
 }
 
+/// Lets Seiri forget a project activation that it cannot recover or undo, for example
+/// after the folder moved, was deleted or became a link. Writes only below `~/.seiri`;
+/// the files in the project stay and are unmanaged afterwards. Relink and removal of
+/// the project are possible again.
+pub fn release_project(
+    seiri: &Path,
+    claude: &Path,
+    project: &str,
+    acknowledged: bool,
+) -> Result<(), ActivationError> {
+    acknowledge(acknowledged)?;
+    FileTransactions::release_project(seiri, claude, project).map_err(Into::into)
+}
+
 fn scope(projects: &ProjectStore, project: &str) -> Result<ProjectScope, ActivationError> {
     projects
         .activation_scope(project)

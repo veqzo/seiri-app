@@ -24,7 +24,7 @@ use std::{
 mod mcp;
 mod project;
 mod release;
-pub use project::{prepare_project, undo_project};
+pub use project::{prepare_project, release_project, undo_project};
 pub use release::{release_mcp, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;

@@ -1,17 +1,19 @@
 //! Project scope of the file transaction ([ADR 0027]): targets resolve below a
 //! registered project folder, and every step reopens that folder and checks its file ID.
 use super::{
-    child, unavailable, valid_id, FileChange, FileTransactions, TargetFile, TransactionError,
-    TransactionRecord,
+    child, known, marker, publish, unavailable, valid_id, FileChange, FileTransactions, TargetFile,
+    TransactionError, TransactionRecord,
 };
-use crate::safe_fs;
+use crate::{profile_store::unique_id, safe_fs};
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
 use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 /// A registered project folder and the file ID that the registration check read.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +60,73 @@ impl FileTransactions {
         };
         drop(transactions.claude_folder(false)?);
         Ok(transactions)
+    }
+
+    /// The exit when a project record cannot be recovered or undone because its folder
+    /// moved, was deleted or became unsafe. It changes only Seiri's own files: a pending
+    /// record of this project gets its state side rolled back and is marked `released`,
+    /// and an active state moves into a backup record. Project files stay as they are and
+    /// count as unmanaged afterwards.
+    pub(crate) fn release_project(
+        seiri_root: &Path,
+        claude_root: &Path,
+        id: &str,
+    ) -> Result<(), TransactionError> {
+        if !valid_project_id(id) {
+            return Err(TransactionError::Invalid);
+        }
+        // Detached scope: an empty path never opens, so no step can reach the project folder.
+        let transactions = Self {
+            project: Some(ProjectScope {
+                id: id.to_owned(),
+                path: PathBuf::new(),
+                identity: (0, 0),
+            }),
+            ..Self::open(seiri_root, claude_root)?
+        };
+        let _lock = transactions.lock()?;
+        if let Some(pending) = transactions.pending()? {
+            if pending.project.as_deref() != Some(id) {
+                return Err(TransactionError::RecoveryRequired);
+            }
+            transactions.release_pending(&pending.id)?;
+        }
+        let Some(state) = transactions.read(&TargetFile::ActivationState)? else {
+            return Ok(());
+        };
+        let change = FileChange {
+            target: TargetFile::ActivationState,
+            expected: Some(state),
+            replacement: None,
+        };
+        transactions
+            .apply_locked(unique_id(), vec![change], false, |_| Ok(()))
+            .map(|_| ())
+    }
+
+    fn release_pending(&self, id: &str) -> Result<(), TransactionError> {
+        let (record, changes) = self
+            .load(id)
+            .map_err(|_| TransactionError::RecoveryRequired)?;
+        if !marker(&record, "completed")? {
+            if let Some(change) = changes
+                .iter()
+                .find(|change| change.target == TargetFile::ActivationState)
+            {
+                let current = Zeroizing::new(self.read(&change.target)?);
+                if *current != change.expected {
+                    if !known(change, &current) {
+                        return Err(TransactionError::Conflict);
+                    }
+                    self.write(&change.target, change.expected.as_deref(), &current)?;
+                }
+            }
+            if !marker(&record, super::PROJECT_RELEASED)? {
+                publish(&record, super::PROJECT_RELEASED, b"1")
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+            }
+        }
+        self.clear_pending()
     }
 
     pub(super) fn project_id(&self) -> Option<&str> {
@@ -175,12 +244,17 @@ impl FileTransactions {
         Ok(missing)
     }
 
-    /// Deletes leftover `.seiri-<id>.tmp` files in the target folders of a project
-    /// record; they can hold `settings.local.json` values. Global scope: no-op.
-    pub(super) fn clean_temporaries(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
+    /// Deletes leftover `.seiri-<id>.tmp` files of record `id` in its target folders;
+    /// they can hold `settings.local.json` values. Global scope: no-op.
+    pub(super) fn clean_temporaries(
+        &self,
+        changes: &[FileChange],
+        id: &str,
+    ) -> Result<(), TransactionError> {
         if self.project.is_none() {
             return Ok(());
         }
+        let window = Window::of(id).ok_or(TransactionError::RecoveryRequired)?;
         let recovery = |_| TransactionError::RecoveryRequired;
         let mut seen = BTreeSet::new();
         for change in changes {
@@ -196,7 +270,7 @@ impl FileTransactions {
                 continue;
             }
             match safe_fs::open_dir(&root, parent) {
-                Ok(dir) => remove_temporaries(&dir)?,
+                Ok(dir) => remove_temporaries(&dir, &window)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(TransactionError::RecoveryRequired),
             }
@@ -207,6 +281,9 @@ impl FileTransactions {
     /// Reopens the registered folder with no-follow and requires the same file ID.
     fn project_root(&self) -> Result<Dir, TransactionError> {
         let scope = self.project.as_ref().ok_or(TransactionError::Invalid)?;
+        if scope.path.as_os_str().is_empty() {
+            return Err(TransactionError::Invalid);
+        }
         let root = safe_fs::open_root(&scope.path).map_err(|_| TransactionError::Conflict)?;
         if folder_identity(&root).map_err(unavailable)? != scope.identity {
             return Err(TransactionError::Conflict);
@@ -232,7 +309,43 @@ impl FileTransactions {
     }
 }
 
-fn remove_temporaries(dir: &Dir) -> Result<(), TransactionError> {
+/// Temporary names and record IDs both come from `unique_id`: time, process, counter.
+/// A leftover of the record has the same process and a time from the record start
+/// to now, so a committed file with a Seiri-like name is kept.
+struct Window {
+    process: u64,
+    start: u128,
+    end: u128,
+}
+impl Window {
+    fn of(id: &str) -> Option<Self> {
+        let (start, process) = parts(id)?;
+        let end = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self {
+            process,
+            start,
+            end,
+        })
+    }
+    fn contains(&self, id: &str) -> bool {
+        parts(id).is_some_and(|(time, process)| {
+            process == self.process && (self.start..=self.end).contains(&time)
+        })
+    }
+}
+
+fn parts(id: &str) -> Option<(u128, u64)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let mut parts = id.split('-');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn remove_temporaries(dir: &Dir, window: &Window) -> Result<(), TransactionError> {
     let recovery = |_| TransactionError::RecoveryRequired;
     for entry in dir.entries().map_err(recovery)? {
         let name = entry.map_err(recovery)?.file_name();
@@ -242,7 +355,7 @@ fn remove_temporaries(dir: &Dir) -> Result<(), TransactionError> {
         let temporary = name
             .strip_prefix(".seiri-")
             .and_then(|rest| rest.strip_suffix(".tmp"))
-            .is_some_and(valid_id);
+            .is_some_and(|id| window.contains(id));
         if !temporary {
             continue;
         }

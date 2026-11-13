@@ -311,10 +311,17 @@ fn pending_project_record_blocks_all_scopes_and_recovers_with_cleanup() {
     f.profile("dev", "commands=['check']");
     f.library("commands/check.md", "check");
     let id = f.apply("dev");
-    let leftover = f.app().join(".claude/commands/.seiri-1-2-3.tmp");
+    let (start, process) = id.split_once('-').unwrap();
+    let process = process.split('-').next().unwrap();
+    let later = start.parse::<u128>().unwrap() + 1;
+    let leftover = f
+        .app()
+        .join(format!(".claude/commands/.seiri-{later}-{process}-999.tmp"));
     f.file(&leftover, "partial");
     let foreign = f.app().join(".claude/commands/.seiri-notes.tmp");
     f.file(&foreign, "keep");
+    let committed = f.app().join(".claude/commands/.seiri-1-2-3.tmp");
+    f.file(&committed, "team");
     f.file(
         &f.seiri().join("activation-pending.json"),
         f.pointer(&id, identity(&f.app())),
@@ -335,7 +342,7 @@ fn pending_project_record_blocks_all_scopes_and_recovers_with_cleanup() {
     activation_apply::recover(&f.seiri(), &f.claude(), true).unwrap();
     assert!(!f.seiri().join("activation-pending.json").exists());
     assert!(!leftover.exists());
-    assert!(foreign.is_file());
+    assert!(foreign.is_file() && committed.is_file());
     assert_eq!(
         fs::read(f.app().join(".claude/commands/check.md")).unwrap(),
         b"check"
@@ -374,4 +381,216 @@ fn recovery_refuses_a_folder_that_replaced_the_project() {
     );
     assert!(!f.app().join("CLAUDE.local.md").exists());
     assert!(f.seiri().join("activation-pending.json").is_file());
+}
+
+fn backup_records(seiri: &Path) -> usize {
+    fs::read_dir(seiri.join("backups")).map_or(0, |entries| entries.count())
+}
+
+#[test]
+fn release_frees_an_active_project_whose_folder_is_gone() {
+    let f = Fixture::new();
+    f.profile("dev", "commands=['check']");
+    f.library("commands/check.md", "check");
+    let id = f.apply("dev");
+    fs::rename(f.app(), f.root.join("work/moved")).unwrap();
+    assert_eq!(f.undo(&id), Err(ActivationError::ProjectUnavailable));
+    assert_eq!(
+        activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, false),
+        Err(ActivationError::Acknowledge)
+    );
+    let records = backup_records(&f.seiri());
+    activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, true).unwrap();
+    assert!(!f.state().exists());
+    assert_eq!(backup_records(&f.seiri()), records + 1);
+    assert!(f
+        .root
+        .join("work/moved/.claude/commands/check.md")
+        .is_file());
+    f.store()
+        .relink(&f.project, &f.root.join("work/moved"))
+        .unwrap();
+    let draft = f.draft("dev");
+    assert_eq!(
+        draft.view.blockers[0],
+        ActivationError::ProjectItem.to_string()
+    );
+}
+
+#[test]
+fn release_clears_a_pending_record_that_recovery_refuses() {
+    let f = Fixture::new();
+    f.profile("dev", "instructions='notes'");
+    f.library("instructions/notes.md", "notes");
+    let id = f.apply("dev");
+    let record = f.seiri().join("backups").join(&id).join("activation");
+    fs::remove_file(record.join("completed")).unwrap();
+    let old = identity(&f.app());
+    fs::rename(f.app(), f.root.join("work/moved")).unwrap();
+    fs::create_dir(f.app()).unwrap();
+    f.file(
+        &f.seiri().join("activation-pending.json"),
+        f.pointer(&id, old),
+    );
+    assert_eq!(
+        activation_apply::recover(&f.seiri(), &f.claude(), true),
+        Err(ActivationError::RecoveryRequired)
+    );
+    activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, true).unwrap();
+    assert!(!f.seiri().join("activation-pending.json").exists());
+    assert!(record.join("released").is_file());
+    assert!(!f.state().exists());
+    assert!(!f.app().join("CLAUDE.local.md").exists());
+    assert!(f.root.join("work/moved/CLAUDE.local.md").is_file());
+    f.store().unregister(&f.project).unwrap();
+}
+
+#[test]
+fn release_never_clears_a_record_of_another_scope() {
+    let f = Fixture::new();
+    f.file(
+        &f.seiri().join("activation-pending.json"),
+        serde_json::to_vec(&serde_json::json!({"id": "1-2-3"})).unwrap(),
+    );
+    assert_eq!(
+        activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, true),
+        Err(ActivationError::RecoveryRequired)
+    );
+    assert!(f.seiri().join("activation-pending.json").is_file());
+}
+
+fn records(seiri: &Path) -> Vec<String> {
+    fs::read_dir(seiri.join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Releases the project and returns the id of the record that moved the state.
+fn release(f: &Fixture) -> String {
+    let before = records(&f.seiri());
+    activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, true).unwrap();
+    let added: Vec<_> = records(&f.seiri())
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    assert_eq!(added.len(), 1);
+    added[0].clone()
+}
+
+#[test]
+fn release_resolves_a_crash_inside_its_own_transaction() {
+    for completed in [false, true] {
+        let f = Fixture::new();
+        f.profile("dev", "commands=['check']");
+        f.library("commands/check.md", "check");
+        f.apply("dev");
+        let id = release(&f);
+        let record = f.seiri().join("backups").join(&id).join("activation");
+        if !completed {
+            fs::remove_file(record.join("completed")).unwrap();
+        }
+        f.file(
+            &f.seiri().join("activation-pending.json"),
+            f.pointer(&id, (0, 0)),
+        );
+        assert_eq!(
+            activation_apply::recover(&f.seiri(), &f.claude(), true),
+            Err(ActivationError::RecoveryRequired)
+        );
+        activation_apply::release_project(&f.seiri(), &f.claude(), &f.project, true).unwrap();
+        assert!(!f.seiri().join("activation-pending.json").exists());
+        assert!(!f.state().exists());
+        assert_eq!(record.join("released").is_file(), !completed);
+        assert!(f.app().join(".claude/commands/check.md").is_file());
+    }
+}
+
+#[test]
+fn a_release_is_final_and_keeps_the_project_files() {
+    let f = Fixture::new();
+    f.profile("dev", "commands=['check']");
+    f.library("commands/check.md", "check");
+    let activation = f.apply("dev");
+    let released = release(&f);
+    assert_eq!(f.undo(&released), Err(ActivationError::Conflict));
+    assert_eq!(f.undo(&activation), Err(ActivationError::Conflict));
+    assert!(!f.state().exists());
+    assert!(f.app().join(".claude/commands/check.md").is_file());
+}
+
+#[test]
+fn a_hard_linked_personal_file_blocks_the_plan() {
+    let f = Fixture::new();
+    f.profile(
+        "dev",
+        "[settings.claude]
+model='sonnet'",
+    );
+    let outside = f.root.join("work/outside.json");
+    f.file(&outside, "{}");
+    fs::create_dir_all(f.app().join(".claude")).unwrap();
+    fs::hard_link(&outside, f.app().join(".claude/settings.local.json")).unwrap();
+    let draft = f.draft("dev");
+    assert!(draft.plan.is_none() && !draft.view.blockers.is_empty());
+    assert_eq!(fs::read(&outside).unwrap(), b"{}");
+}
+
+#[cfg(windows)]
+fn link(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    // cmd's mklink is required to create this synthetic junction, never for file removal.
+    let output = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+}
+
+#[cfg(unix)]
+fn link(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_linked_claude_folder_blocks_the_plan() {
+    let f = Fixture::new();
+    f.profile(
+        "dev",
+        "commands=['check']
+instructions='notes'",
+    );
+    f.library("commands/check.md", "check");
+    f.library("instructions/notes.md", "notes");
+    let outside = f.root.join("work/outside");
+    fs::create_dir_all(&outside).unwrap();
+    link(&f.app().join(".claude"), &outside);
+    let draft = f.draft("dev");
+    assert!(draft.plan.is_none() && !draft.view.blockers.is_empty());
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(!f.app().join("CLAUDE.local.md").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_folder_swapped_for_a_link_after_the_plan_gets_no_write() {
+    let f = Fixture::new();
+    f.profile("dev", "commands=['check']");
+    f.library("commands/check.md", "check");
+    let plan = f.draft("dev").plan.unwrap();
+    let outside = f.root.join("work/outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(f.app().join(".claude")).unwrap();
+    link(&f.app().join(".claude/commands"), &outside);
+    assert!(plan
+        .apply_project(&f.store(), &f.seiri(), &f.claude(), true)
+        .is_err());
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(!f.claude().join("commands").exists());
+    assert!(!f.state().exists());
+    assert!(!f.seiri().join("activation-pending.json").exists());
 }

@@ -23,6 +23,9 @@ const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const PENDING: &str = "activation-pending.json";
 /// Record marker of an MCP release; such a record is never undone (ADR 0026).
 const RELEASED: &str = "mcp-released";
+/// Record marker of a project release: a pending record that was given up, never undone
+/// and never recovered (ADR 0027).
+const PROJECT_RELEASED: &str = "released";
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -432,7 +435,7 @@ impl FileTransactions {
             return Err(TransactionError::RecoveryRequired);
         }
         if completed {
-            self.clean_temporaries(&changes)?;
+            self.clean_temporaries(&changes, &result.id)?;
             self.clear_pending()?;
             return Ok(Recovery::Completed(result));
         }
@@ -442,7 +445,7 @@ impl FileTransactions {
             publish(&record, "rolled-back", b"1")
                 .map_err(|_| TransactionError::RecoveryRequired)?;
         }
-        self.clean_temporaries(&changes)?;
+        self.clean_temporaries(&changes, &result.id)?;
         self.clear_pending()?;
         Ok(Recovery::RolledBack(result))
     }

@@ -131,14 +131,9 @@ mod tests {
     #[test]
     fn live_pid_counts_and_dead_pid_does_not() {
         let dir = home("live");
-        let live = std::process::id();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--list")
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
+        // Keep entry-counting independent of OS process enumeration and PID lifetime.
+        let live = 41;
+        let dead = 42;
         std::fs::write(
             dir.join(format!("sessions/{live}.json")),
             format!(r#"{{"pid":{live},"x":1}}"#),
@@ -150,13 +145,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            scan(&dir),
+            scan_with(&dir, &|pids| pids.iter().map(|pid| *pid == live).collect()),
             SessionScan {
                 running: 1,
                 unverified: false
             }
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn current_process_is_alive() {
+        assert_eq!(alive(&[std::process::id()]), vec![true]);
     }
 
     #[test]

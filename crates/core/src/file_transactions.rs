@@ -21,6 +21,8 @@ const MAX_FILES: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MANIFEST: usize = 2 * 1024 * 1024;
 const PENDING: &str = "activation-pending.json";
+/// Record marker of an MCP release; such a record is never undone (ADR 0026).
+const RELEASED: &str = "mcp-released";
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -236,13 +238,14 @@ impl FileTransactions {
         before_write: impl FnMut(usize) -> Result<(), TransactionError>,
     ) -> Result<TransactionRecord, TransactionError> {
         let _lock = self.lock()?;
-        self.apply_locked(unique_id(), changes, before_write)
+        self.apply_locked(unique_id(), changes, false, before_write)
     }
 
     fn apply_locked(
         &self,
         id: String,
         changes: Vec<FileChange>,
+        released: bool,
         mut before_write: impl FnMut(usize) -> Result<(), TransactionError>,
     ) -> Result<TransactionRecord, TransactionError> {
         if self.pending()?.is_some() {
@@ -302,6 +305,10 @@ impl FileTransactions {
             }
         }
         publish(&record, "manifest.json", &encoded)?;
+        if released {
+            // Undo would restore MCP ownership that points to unreadable records.
+            publish(&record, RELEASED, b"1")?;
+        }
         let pointer = serde_json::to_vec(&Pending { id: id.clone() })
             .map_err(|_| TransactionError::Invalid)?;
         publish(&self.seiri, PENDING, &pointer).map_err(|_| TransactionError::RecoveryRequired)?;
@@ -314,7 +321,11 @@ impl FileTransactions {
                 before_write(index)?;
                 self.check(change, &change.expected)?;
                 if change.expected != change.replacement {
-                    self.write(&change.target, change.replacement.as_deref())?;
+                    self.write(
+                        &change.target,
+                        change.replacement.as_deref(),
+                        &change.expected,
+                    )?;
                 }
             }
             Ok(())
@@ -348,7 +359,10 @@ impl FileTransactions {
             return Err(TransactionError::RecoveryRequired);
         }
         let (record, changes) = self.load(id)?;
-        if !marker(&record, "completed")? || marker(&record, "rolled-back")? {
+        if !marker(&record, "completed")?
+            || marker(&record, "rolled-back")?
+            || marker(&record, RELEASED)?
+        {
             return Err(TransactionError::Invalid);
         }
         let mut reversed = Vec::with_capacity(changes.len());
@@ -363,17 +377,27 @@ impl FileTransactions {
             }
             reversed.push(change);
         }
-        self.apply_locked(unique_id(), reversed, |_| Ok(()))
+        self.apply_locked(unique_id(), reversed, false, |_| Ok(()))
     }
 
     /// Explicit only. Nothing reads or changes agent files automatically on startup.
     pub fn recover(&self) -> Result<Recovery, TransactionError> {
+        self.recover_with(false)
+    }
+
+    /// Recovery after a lost backup key: rolls back every plaintext target and
+    /// leaves `~/.claude.json` as it is (ADR 0026). Never decrypts a side.
+    pub(crate) fn recover_without_mcp(&self) -> Result<Recovery, TransactionError> {
+        self.recover_with(true)
+    }
+
+    fn recover_with(&self, skip_mcp: bool) -> Result<Recovery, TransactionError> {
         let _lock = self.lock()?;
         let Some(pending) = self.pending()? else {
             return Ok(Recovery::NothingPending);
         };
         let (record, changes) = self
-            .load(&pending.id)
+            .load_with(&pending.id, skip_mcp)
             .map_err(|_| TransactionError::RecoveryRequired)?;
         let result = TransactionRecord {
             id: pending.id,
@@ -417,13 +441,34 @@ impl FileTransactions {
         self.pending().map(|pending| pending.is_some())
     }
 
+    /// True when the pending record has an encrypted `mcpConfig` side and the
+    /// backup key cannot be read. The preview then offers the MCP release.
+    pub(crate) fn pending_key_missing(&self) -> Result<bool, TransactionError> {
+        let Some(pending) = self.pending()? else {
+            return Ok(false);
+        };
+        let archive = self.archive(&pending.id)?;
+        if !archive
+            .manifest
+            .entries
+            .iter()
+            .any(|entry| entry.target == TargetFile::McpConfig)
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.backup_key(false),
+            Err(TransactionError::Keyring)
+        ))
+    }
+
     pub(crate) fn apply_named(
         &self,
         id: String,
         changes: Vec<FileChange>,
     ) -> Result<TransactionRecord, TransactionError> {
         let _lock = self.lock()?;
-        self.apply_locked(id, changes, |_| Ok(()))
+        self.apply_locked(id, changes, false, |_| Ok(()))
     }
 
     fn lock(&self) -> Result<std::fs::File, TransactionError> {
@@ -471,7 +516,14 @@ impl FileTransactions {
         change: &FileChange,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
-        if *Zeroizing::new(self.read(&change.target)?) != *expected {
+        self.check_target(&change.target, expected)
+    }
+    fn check_target(
+        &self,
+        target: &TargetFile,
+        expected: &Option<Vec<u8>>,
+    ) -> Result<(), TransactionError> {
+        if *Zeroizing::new(self.read(target)?) != *expected {
             return Err(TransactionError::Conflict);
         }
         Ok(())
@@ -494,12 +546,20 @@ impl FileTransactions {
             Err(_) => Err(TransactionError::Invalid),
         }
     }
-    fn write(&self, target: &TargetFile, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
+    /// Writes `bytes` only while the target still holds `expected`. Files are rechecked
+    /// after the temporary file is flushed, right before the rename or removal.
+    fn write(
+        &self,
+        target: &TargetFile,
+        bytes: Option<&[u8]>,
+        expected: &Option<Vec<u8>>,
+    ) -> Result<(), TransactionError> {
         if let TargetFile::SkillLink { name } = target {
             return self.write_link(name, bytes);
         }
+        let guard = || self.check_target(target, expected);
         if *target == TargetFile::McpConfig {
-            return self.write_mcp(bytes);
+            return self.write_mcp(bytes, guard);
         }
         let path = target.path()?;
         let root = if *target == TargetFile::ActivationState {
@@ -519,14 +579,7 @@ impl FileTransactions {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(TransactionError::Invalid)?;
-        match bytes {
-            Some(bytes) => atomic_file(&parent, name, bytes, false),
-            None => match parent.remove_file(name) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(unavailable(error)),
-            },
-        }
+        replace_file(&parent, name, bytes, guard)
     }
     fn read_link(&self, name: &str) -> Result<Option<Vec<u8>>, TransactionError> {
         validate_name(name).map_err(|_| TransactionError::Invalid)?;
@@ -641,14 +694,24 @@ impl FileTransactions {
             if !known(change, &current) {
                 return Err(TransactionError::Conflict);
             }
-            self.write(&change.target, change.expected.as_deref())?;
+            self.write(&change.target, change.expected.as_deref(), &current)?;
         }
         Ok(())
     }
     fn load(&self, id: &str) -> Result<(Dir, Vec<FileChange>), TransactionError> {
+        self.load_with(id, false)
+    }
+    fn load_with(
+        &self,
+        id: &str,
+        skip_mcp: bool,
+    ) -> Result<(Dir, Vec<FileChange>), TransactionError> {
         let archive = self.archive(id)?;
         let mut changes = Vec::new();
         for (index, entry) in archive.manifest.entries.iter().enumerate() {
+            if skip_mcp && entry.target == TargetFile::McpConfig {
+                continue;
+            }
             changes.push(FileChange {
                 target: entry.target.clone(),
                 expected: archive.side(index, true, &entry.target)?,
@@ -904,6 +967,37 @@ fn atomic_file_with(
     no_clobber: bool,
     after_publish: impl FnOnce(),
 ) -> Result<(), TransactionError> {
+    atomic_file_guarded(dir, name, bytes, no_clobber, || Ok(()), after_publish)
+}
+
+/// Replaces or removes an agent file; `guard` rechecks the expected bytes first.
+fn replace_file(
+    dir: &Dir,
+    name: &str,
+    bytes: Option<&[u8]>,
+    guard: impl FnOnce() -> Result<(), TransactionError>,
+) -> Result<(), TransactionError> {
+    match bytes {
+        Some(bytes) => atomic_file_guarded(dir, name, bytes, false, guard, || {}),
+        None => {
+            guard()?;
+            match dir.remove_file(name) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(unavailable(error)),
+            }
+        }
+    }
+}
+
+fn atomic_file_guarded(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    no_clobber: bool,
+    before_rename: impl FnOnce() -> Result<(), TransactionError>,
+    after_publish: impl FnOnce(),
+) -> Result<(), TransactionError> {
     // The caller holds the OS transaction lock, or owns a fresh exclusive
     // backup directory. Never create a second link to a journal file.
     if no_clobber {
@@ -928,6 +1022,7 @@ fn atomic_file_with(
         file.write_all(bytes).map_err(unavailable)?;
         file.sync_all().map_err(unavailable)?;
         drop(file);
+        before_rename()?;
         dir.rename(&temporary, dir, name).map_err(unavailable)?;
         after_publish();
         Ok(())

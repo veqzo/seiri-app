@@ -741,3 +741,107 @@ fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
     );
     assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
 }
+
+#[test]
+fn a_stale_expected_value_blocks_the_rename_and_the_removal() {
+    let f = Fixture::new();
+    f.file("claude/commands/check.md", "claude wrote this");
+    let store = f.store();
+    let target = TargetFile::Command {
+        name: "check".into(),
+    };
+    let stale = Some(b"seiri checked this".to_vec());
+    assert_eq!(
+        store.write(&target, Some(b"new"), &stale),
+        Err(TransactionError::Conflict)
+    );
+    assert_eq!(
+        store.write(&target, None, &stale),
+        Err(TransactionError::Conflict)
+    );
+    assert_eq!(f.bytes("claude/commands/check.md"), b"claude wrote this");
+    let left: Vec<_> = fs::read_dir(f.0.join("claude/commands"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["check.md"]);
+}
+
+#[derive(Default)]
+struct KeyVault(std::sync::Mutex<Option<[u8; 32]>>);
+impl crate::mcp::SecretReader for KeyVault {
+    fn read(&self, _: &str) -> Result<Zeroizing<Vec<u8>>, crate::mcp::SecretReadError> {
+        Err(crate::mcp::SecretReadError)
+    }
+}
+impl crate::backup_crypto::BackupKeys for KeyVault {
+    fn backup_key(
+        &self,
+        create: bool,
+    ) -> Result<Zeroizing<[u8; 32]>, crate::backup_crypto::BackupKeyError> {
+        let mut key = self.0.lock().unwrap();
+        if key.is_none() && create {
+            *key = Some([9; 32]);
+        }
+        key.map(Zeroizing::new)
+            .ok_or(crate::backup_crypto::BackupKeyError)
+    }
+}
+
+#[test]
+fn a_lost_key_never_creates_a_second_key_and_recovery_skips_the_mcp_file() {
+    let f = Fixture::new();
+    f.file("claude/commands/first.md", "original");
+    let vault = Arc::new(KeyVault::default());
+    let store =
+        FileTransactions::open_with_keys(&f.0.join("seiri"), &f.0.join("claude"), vault.clone())
+            .unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| store.apply_with(
+        vec![
+            f.change("first", Some(b"original"), Some(b"new")),
+            FileChange {
+                target: TargetFile::McpConfig,
+                expected: None,
+                replacement: Some(b"{\"mcpServers\": {}}".to_vec()),
+            },
+            f.change("second", None, Some(b"new")),
+        ],
+        |index| {
+            if index == 2 {
+                panic!("synthetic interruption");
+            }
+            Ok(())
+        }
+    )))
+    .is_err());
+    assert!(f.0.join("seiri/backup-key-in-use").exists());
+    *vault.0.lock().unwrap() = None;
+    assert_eq!(
+        store.backup_key(true).err(),
+        Some(TransactionError::Keyring)
+    );
+    assert!(vault.0.lock().unwrap().is_none());
+    assert_eq!(
+        store.recover().err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    assert!(store.pending_key_missing().unwrap());
+    assert!(matches!(
+        store.recover_without_mcp().unwrap(),
+        Recovery::RolledBack(_)
+    ));
+    assert_eq!(f.bytes("claude/commands/first.md"), b"original");
+    assert_eq!(f.bytes(".claude.json"), b"{\"mcpServers\": {}}");
+    assert!(!store.pending_key_missing().unwrap());
+    assert!(store.backup_key_unreadable().unwrap());
+    store.release_mcp(unique_id(), None).unwrap();
+    assert!(!f.0.join("seiri/backup-key-in-use").exists());
+    store.backup_key(true).unwrap();
+    assert!(vault.0.lock().unwrap().is_some());
+    assert_eq!(
+        store.release_mcp(unique_id(), None),
+        Err(TransactionError::Conflict),
+        "a working key is never released"
+    );
+    assert!(f.0.join("seiri/backup-key-in-use").exists());
+}

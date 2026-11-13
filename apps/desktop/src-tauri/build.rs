@@ -16,6 +16,7 @@ fn main() {
             "apply_profile_activation",
             "undo_profile_activation",
             "recover_profile_activation",
+            "release_mcp_ownership",
             "run_doctor",
             "detect_setup",
         ]),

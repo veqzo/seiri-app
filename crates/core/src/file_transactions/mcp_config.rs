@@ -1,7 +1,7 @@
 //! The `mcpConfig` target: `~/.claude.json` reads, writes, encrypted backup sides and
 //! server-level undo (ADR 0026).
 use super::{
-    atomic_file, unavailable, FileChange, FileTransactions, TargetFile, TransactionArchive,
+    marker, publish, replace_file, FileChange, FileTransactions, TargetFile, TransactionArchive,
     TransactionError,
 };
 use crate::{backup_crypto, mcp_overlay, safe_fs};
@@ -9,12 +9,53 @@ use std::{borrow::Cow, io};
 use zeroize::Zeroizing;
 
 const NAME: &str = ".claude.json";
+/// Published after the first key use. While it exists, a missing key is an error and
+/// never a reason to create a second key next to unreadable records.
+const KEY_MARKER: &str = "backup-key-in-use";
 
 impl FileTransactions {
     pub(super) fn backup_key(&self, create: bool) -> Result<Zeroizing<[u8; 32]>, TransactionError> {
         let keys = self.keys.as_ref().ok_or(TransactionError::Keyring)?;
-        keys.backup_key(create)
-            .map_err(|_| TransactionError::Keyring)
+        let in_use = marker(&self.seiri, KEY_MARKER)?;
+        let key = keys
+            .backup_key(create && !in_use)
+            .map_err(|_| TransactionError::Keyring)?;
+        // Only the locked apply path creates keys; it also publishes the marker.
+        if create && !in_use {
+            publish(&self.seiri, KEY_MARKER, b"1")?;
+        }
+        Ok(key)
+    }
+
+    /// True when the backup key cannot be read. The MCP release requires it.
+    pub(crate) fn backup_key_unreadable(&self) -> Result<bool, TransactionError> {
+        match self.backup_key(false) {
+            Ok(_) => Ok(false),
+            Err(TransactionError::Keyring) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Commits the state without MCP ownership as a record that undo refuses, then
+    /// removes the key marker, so the next MCP apply may create a new key. Both steps
+    /// run under one lock. Old encrypted sides stay unreadable.
+    pub(crate) fn release_mcp(
+        &self,
+        id: String,
+        changes: Option<Vec<FileChange>>,
+    ) -> Result<(), TransactionError> {
+        let _lock = self.lock()?;
+        if !self.backup_key_unreadable()? {
+            return Err(TransactionError::Conflict);
+        }
+        if let Some(changes) = changes {
+            self.apply_locked(id, changes, true, |_| Ok(()))?;
+        }
+        match self.seiri.remove_file(KEY_MARKER) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(TransactionError::Unavailable),
+        }
     }
 
     fn home(&self) -> Result<&cap_std::fs::Dir, TransactionError> {
@@ -32,16 +73,12 @@ impl FileTransactions {
         }
     }
 
-    pub(super) fn write_mcp(&self, bytes: Option<&[u8]>) -> Result<(), TransactionError> {
-        let home = self.home()?;
-        match bytes {
-            Some(bytes) => atomic_file(home, NAME, bytes, false),
-            None => match home.remove_file(NAME) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(unavailable(error)),
-            },
-        }
+    pub(super) fn write_mcp(
+        &self,
+        bytes: Option<&[u8]>,
+        guard: impl FnOnce() -> Result<(), TransactionError>,
+    ) -> Result<(), TransactionError> {
+        replace_file(self.home()?, NAME, bytes, guard)
     }
 
     /// Turns a byte-level undo into a server-level undo when the file changed since

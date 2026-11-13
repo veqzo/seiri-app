@@ -134,3 +134,24 @@ pub async fn recover_profile_activation(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn release_mcp_ownership(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ProfileState>,
+    activation: tauri::State<'_, ActivationState>,
+    acknowledged: bool,
+) -> Result<(), String> {
+    let adapter = adapter(&app)?;
+    let cache = Arc::clone(&activation.0);
+    run(&state, move |_| {
+        cache
+            .lock()
+            .map_err(|_| CACHE_ERROR.to_string())?
+            .invalidate();
+        adapter
+            .release_mcp(acknowledged)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}

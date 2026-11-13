@@ -110,6 +110,9 @@ pub trait Adapter {
     /// Finish an interrupted transaction from its journal.
     fn recover(&self, acknowledged: bool) -> Result<(), ActivationError>;
 
+    /// Drop MCP ownership after a lost backup key; `~/.claude.json` stays unchanged.
+    fn release_mcp(&self, acknowledged: bool) -> Result<(), ActivationError>;
+
     /// Read-only checks of the agent folder and the saved profiles.
     fn doctor(&self, store: &ProfileStore, search_path: Option<&OsStr>) -> doctor::Report;
 }

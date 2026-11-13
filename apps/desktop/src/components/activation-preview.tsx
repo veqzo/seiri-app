@@ -19,6 +19,7 @@ interface Preview {
     activeProfile: string | null;
     undoTransaction: string | null;
     recoveryRequired: boolean;
+    mcpRelease: boolean;
     blockers: string[];
     changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
     settings: SettingRow[];
@@ -57,8 +58,15 @@ function settingChange(row: SettingRow) {
     case "released": return `Keep current value: ${row.current ?? "Not set"}`;
   }
 }
-type Operation = "apply" | "undo" | "recover";
-const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation" };
+type Operation = "apply" | "undo" | "recover" | "release";
+const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation", release: "Release MCP ownership" };
+const commands = { apply: "apply_profile_activation", undo: "undo_profile_activation", recover: "recover_profile_activation", release: "release_mcp_ownership" } satisfies Record<Operation, string>;
+const successMessages = {
+  apply: "File profile activated. A local backup was saved.",
+  undo: "Activation undone. Previous files and active profile restored.",
+  recover: "Activation recovery completed. Review the refreshed state.",
+  release: "MCP ownership released. ~/.claude.json was not changed.",
+} satisfies Record<Operation, string>;
 const labels = {
   create: "Would create",
   unchanged: "Unchanged",
@@ -159,12 +167,8 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
         : action === "undo"
           ? { transactionId: activation.undoTransaction, acknowledged: true }
           : { acknowledged: true };
-      await invoke(`${action}_profile_activation`, args);
-      setActionFeedback(action === "apply"
-        ? "File profile activated. A local backup was saved."
-        : action === "undo"
-          ? "Activation undone. Previous files and active profile restored."
-          : "Activation recovery completed. Review the refreshed state.");
+      await invoke(commands[action], args);
+      setActionFeedback(successMessages[action]);
       setConfirmation(null);
       setResult(null);
       previous.current = null;
@@ -240,6 +244,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
             {canApply && <Button disabled={busy || !!error} onClick={(event) => confirm("apply", event.currentTarget)}>Activate file profile</Button>}
             {activation.undoTransaction && !activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("undo", event.currentTarget)}>Undo activation</Button>}
             {activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("recover", event.currentTarget)}>Recover activation</Button>}
+            {activation.mcpRelease && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("release", event.currentTarget)}>Release MCP ownership</Button>}
           </div>
           <p className="profile-notice" role={activation.runningSessions > 0 || activation.sessionsUnverified ? "alert" : undefined}>
             {activation.runningSessions > 0
@@ -259,7 +264,9 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
               ? `Apply the reviewed file changes for “${name}”? A backup will preserve the current files and active profile.`
               : confirmation === "undo"
                 ? "Restore the files and active profile from before the last activation? Undo creates its own backup."
-                : "Resolve the pending transaction from its local backup? Incomplete writes are rolled back; completed writes are retained."}</p>
+                : confirmation === "release"
+                  ? "Use this only when the MCP backup key is lost. ~/.claude.json stays as it is, and the servers that Seiri wrote stay as your own entries. Other pending file changes are rolled back. Old MCP backups stay unreadable."
+                  : "Resolve the pending transaction from its local backup? Incomplete writes are rolled back; completed writes are retained."}</p>
             {confirmation === "apply" && activation && <dl className="activation-confirm-facts">
               <div><dt>Profile</dt><dd>{activation.activeProfile ?? "None"} → {name}</dd></div>
               <div><dt>Files to change</dt><dd>{activation.changes.length}</dd></div>

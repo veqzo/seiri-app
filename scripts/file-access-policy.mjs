@@ -75,6 +75,13 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/activation_apply/release.rs",
+    {
+      reason: "FileTransactions::read uses safe_fs",
+      allow: [PATH_READ],
+    },
+  ],
+  [
     "crates/core/src/activation_apply.rs",
     {
       reason: "FileTransactions::open and FileTransactions::read use safe_fs",

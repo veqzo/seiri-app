@@ -344,3 +344,64 @@ fn a_locked_keyring_or_unsafe_file_blocks_without_writes() {
         [ActivationError::McpUnavailable.to_string()]
     );
 }
+
+#[test]
+fn a_lost_key_offers_a_release_that_keeps_the_file_and_the_managed_files() {
+    let f = Fixture::new();
+    f.library(Some(ORIGINAL));
+    f.profile("mixed", "commands=['check']\nmcp=['alpha']");
+    let command = f.seiri().join("library/commands/check.md");
+    fs::create_dir_all(command.parent().unwrap()).unwrap();
+    fs::write(&command, "check\n").unwrap();
+    f.apply("mixed");
+    let written = f.read().unwrap();
+    let release = |acknowledged| {
+        activation_apply::release_mcp_with_vault(
+            &f.seiri(),
+            &f.claude(),
+            acknowledged,
+            f.vault.clone(),
+        )
+    };
+    assert_eq!(
+        release(true),
+        Err(ActivationError::Conflict),
+        "key still works"
+    );
+    *f.vault.key.lock().unwrap() = None;
+
+    let draft = f.draft("empty");
+    assert!(draft.plan.is_none());
+    assert_eq!(draft.view.blockers, [ActivationError::Keyring.to_string()]);
+    assert!(draft.view.mcp_release);
+    assert!(f.vault.key.lock().unwrap().is_none(), "no second key");
+
+    assert_eq!(release(false), Err(ActivationError::Acknowledge));
+    release(true).unwrap();
+    assert_eq!(f.read().unwrap(), written);
+    assert_eq!(
+        fs::read(f.claude().join("commands/check.md")).unwrap(),
+        b"check\n"
+    );
+
+    let draft = f.draft("empty");
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    assert!(!draft.view.mcp_release);
+    let released = draft.view.undo_transaction.clone().unwrap();
+    assert_eq!(
+        f.undo(&released),
+        Err(ActivationError::Unavailable),
+        "release is final"
+    );
+    assert!(draft.view.mcp.is_empty());
+    f.apply("empty");
+    assert!(!f.claude().join("commands/check.md").exists());
+    assert_eq!(f.read().unwrap(), written);
+    assert!(server(&written, "alpha").is_some());
+
+    f.apply("b");
+    assert!(
+        f.vault.key.lock().unwrap().is_some(),
+        "new key after release"
+    );
+}

@@ -101,6 +101,10 @@ impl Adapter for ClaudeCodeAdapter {
         activation_apply::recover(&self.seiri, &self.claude, acknowledged)
     }
 
+    fn release_mcp(&self, acknowledged: bool) -> Result<(), ActivationError> {
+        activation_apply::release_mcp(&self.seiri, &self.claude, acknowledged)
+    }
+
     fn doctor(&self, store: &ProfileStore, search_path: Option<&OsStr>) -> doctor::Report {
         let inventory = self.inventory.scan();
         doctor::claude(&self.claude, store, &self.detect(search_path), &inventory)

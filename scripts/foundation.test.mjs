@@ -63,6 +63,7 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-apply-profile-activation",
     "allow-undo-profile-activation",
     "allow-recover-profile-activation",
+    "allow-release-mcp-ownership",
     "allow-run-doctor",
     "allow-detect-setup",
   ]);

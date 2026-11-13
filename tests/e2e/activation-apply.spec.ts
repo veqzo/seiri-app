@@ -3,7 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { readFileSync } from "node:fs";
 const config = JSON.parse(readFileSync(new URL("../../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 
-async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" | "sessions" | "settings" | "mcp" = "normal") {
+async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "failure" | "refresh-failure" | "slow" | "sessions" | "settings" | "mcp" | "keyring" = "normal") {
   await page.route("**/*", async (route) => {
     if (!route.request().isNavigationRequest()) return route.continue();
     const response = await route.fetch();
@@ -13,7 +13,7 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
     const root = window as unknown as { isTauri: boolean; mutations: number; __TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> } };
     root.isTauri = true;
     root.mutations = 0;
-    let active = false, pending = mode === "pending", calls = 0, token: string | null = null;
+    let active = false, pending = mode === "pending", keyLost = mode === "keyring", calls = 0, token: string | null = null;
     root.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
       if (command === "list_profiles") return { profiles: [{ name: "backend", scope: "global", targets: ["claude"], commands: 1, skills: 0, agents: 0, mcp: 0, instructions: 0 }], skipped: 0 };
       if (command === "list_library") return { items: [], rejected: 0 };
@@ -21,12 +21,12 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
       if (command === "preview_profile_activation") {
         calls += 1;
         if (mode === "refresh-failure" && active) throw "The saved profile is unavailable. Close the preview and reload profiles.";
-        token = mode === "blocked" || pending ? null : `plan-${calls}`;
+        token = mode === "blocked" || pending || keyLost ? null : `plan-${calls}`;
         return { profile: "backend", toolRulesDeferred: false,
           rows: [{ kind: "command", name: "check", target: "~/.claude/commands/check.md", status: active ? "unchanged" : "create", reason: null }],
-          activation: { token, activeProfile: active ? "backend" : null, undoTransaction: active ? "123-456-789" : null, recoveryRequired: pending,
-            blockers: mode === "blocked" ? ["Activation supports global Claude file profiles only. Remove tool rules before retrying."] : pending ? ["A pending activation needs recovery before another change can run."] : [],
-            changes: active || pending || mode === "blocked" ? [] : [{ target: "~/.claude/commands/check.md", action: "create" }], managedFiles: 1,
+          activation: { token, activeProfile: active ? "backend" : null, undoTransaction: active ? "123-456-789" : null, recoveryRequired: pending, mcpRelease: keyLost,
+            blockers: mode === "blocked" ? ["Activation supports global Claude file profiles only. Remove tool rules before retrying."] : pending ? ["A pending activation needs recovery before another change can run."] : keyLost ? ["The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again. If the backup key is lost, release MCP ownership."] : [],
+            changes: active || pending || keyLost || mode === "blocked" ? [] : [{ target: "~/.claude/commands/check.md", action: "create" }], managedFiles: 1,
             settings: mode === "settings" && !active ? [
               { key: "model", current: "\"opus\"", next: "\"sonnet\"", action: "set", changedOutside: false },
               { key: "language", current: "\"English\"", next: null, action: "released", changedOutside: true },
@@ -48,6 +48,7 @@ async function desktop(page: Page, mode: "normal" | "blocked" | "pending" | "fai
         if (args.transactionId !== "123-456-789") throw new Error("Wrong undo target");
         active = false;
       } else if (command === "recover_profile_activation") pending = false;
+      else if (command === "release_mcp_ownership") keyLost = false;
       else throw new Error(`Unexpected command: ${command}`);
       root.mutations += 1;
       return { backupId: "987-654-321" };
@@ -134,6 +135,26 @@ test("pending activation offers explicit recovery", async ({ page }) => {
   await expect(page.getByText("Activation recovery completed. Review the refreshed state.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Recover activation", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Activate file profile", exact: true })).toBeEnabled();
+});
+
+test("a lost backup key offers an explicit MCP release", async ({ page }) => {
+  await desktop(page, "keyring");
+  await expect(page.getByText(/release MCP ownership/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Activate file profile", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Release MCP ownership", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("~/.claude.json stays as it is");
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    const results = await new AxeBuilder({ page }).include(".activation-dialog").analyze();
+    expect(results.violations).toEqual([]);
+  }
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "Release MCP ownership", exact: true }).click();
+  await expect(page.getByText("MCP ownership released. ~/.claude.json was not changed.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Release MCP ownership", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Activate file profile", exact: true })).toBeEnabled();
+  expect(await page.evaluate(() => (window as unknown as { mutations: number }).mutations)).toBe(1);
 });
 
 test("failed apply consumes the plan and offers refresh", async ({ page }) => {

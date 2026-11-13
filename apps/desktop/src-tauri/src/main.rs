@@ -47,6 +47,7 @@ fn main() {
             activation::apply_profile_activation,
             activation::undo_profile_activation,
             activation::recover_profile_activation,
+            activation::release_mcp_ownership,
             doctor::run_doctor,
             first_run::detect_setup,
             library::list_library,

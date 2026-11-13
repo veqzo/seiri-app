@@ -22,6 +22,8 @@ use std::{
 };
 
 mod mcp;
+mod release;
+pub use release::{release_mcp, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;
 const MAX_ARCHIVES: usize = 32;
@@ -69,7 +71,7 @@ impl std::fmt::Display for ActivationError {
             Self::RecoveryRequired => "A pending activation needs recovery before another change can run.",
             Self::McpUnavailable => "An MCP server of the profile cannot be resolved. Check that it exists in the library and that its secrets are in the OS keyring, then refresh the preview.",
             Self::McpFile => "~/.claude.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
-            Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again.",
+            Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again. If the backup key is lost, release MCP ownership.",
         })
     }
 }
@@ -149,6 +151,8 @@ pub struct ActivationView {
     pub active_profile: Option<String>,
     pub undo_transaction: Option<String>,
     pub recovery_required: bool,
+    /// A lost or unusable backup key blocks the plan or the recovery (ADR 0026).
+    pub mcp_release: bool,
     pub blockers: Vec<String>,
     pub changes: Vec<ChangeSummary>,
     pub settings: Vec<SettingRow>,
@@ -251,6 +255,7 @@ pub fn prepare_with_vault(
         active_profile: None,
         undo_transaction: None,
         recovery_required: false,
+        mcp_release: false,
         blockers: vec![],
         changes: vec![],
         settings: vec![],
@@ -266,6 +271,7 @@ pub fn prepare_with_vault(
         let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
         view.recovery_required = transactions.has_pending()?;
         if view.recovery_required {
+            view.mcp_release = transactions.pending_key_missing().unwrap_or(false);
             return Err(ActivationError::RecoveryRequired);
         }
         let state_bytes = transactions.read(&TargetFile::ActivationState)?;
@@ -273,6 +279,8 @@ pub fn prepare_with_vault(
         if let Some(state) = &state {
             view.active_profile = Some(state.profile.clone());
             view.undo_transaction = Some(state.transaction.clone());
+            // Offered only when a keyring error below blocks the plan.
+            view.mcp_release = state.mcp.is_some();
         }
         let document = store.load(name).map_err(|_| ActivationError::Unavailable)?;
         let mut desired = desired_files(&document, seiri)?;
@@ -437,10 +445,15 @@ pub fn prepare_with_vault(
     })();
     match plan {
         Ok(plan) => Draft {
-            view,
+            view: ActivationView {
+                mcp_release: false,
+                ..view
+            },
             plan: Some(plan),
         },
         Err(error) => {
+            view.mcp_release &= error == ActivationError::Keyring
+                || (error == ActivationError::RecoveryRequired && view.recovery_required);
             view.changes.clear();
             view.settings.clear();
             view.mcp.clear();
@@ -941,6 +954,7 @@ mod cache_tests {
                 active_profile: None,
                 undo_transaction: None,
                 recovery_required: false,
+                mcp_release: false,
                 blockers: vec![],
                 changes: vec![],
                 settings: vec![],

@@ -25,7 +25,12 @@ impl Fixture {
         ProfileStore::new(self.0.join(".seiri"))
     }
     fn path(&self, relative: &str) -> PathBuf {
-        self.0.join(".seiri").join(relative)
+        let root = self.0.join(".seiri");
+        if relative.is_empty() {
+            root
+        } else {
+            root.join(relative)
+        }
     }
 }
 impl Drop for Fixture {

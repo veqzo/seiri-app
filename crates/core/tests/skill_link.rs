@@ -225,3 +225,25 @@ fn a_replaced_link_blocks_the_next_plan() {
     assert!(!draft.view.blockers.is_empty() || draft.plan.is_none());
     assert_eq!(fs::read(f.link().join("SKILL.md")).unwrap(), b"foreign\n");
 }
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn default_mode_activates_a_new_skill_as_a_link() {
+    assert_eq!(activation_apply::DEFAULT_SKILL_MODE, SkillMode::Link);
+    let f = Fixture::new();
+    f.skill("default link");
+    f.profile("default", "skills=['demo']");
+    let draft = activation_apply::prepare(
+        &f.store(),
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        "default",
+    );
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    let record = draft
+        .plan
+        .unwrap()
+        .apply(&f.store(), &f.0.join("seiri"), &f.0.join("claude"), true)
+        .unwrap();
+    assert_eq!(f.linked_id().as_deref(), Some(record.id.as_str()));
+}

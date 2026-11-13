@@ -39,14 +39,14 @@ pub enum SkillMode {
     Copy,
     Link,
 }
-/// Link on Windows (junction, checked 2026-11-12) and macOS (symlink, checked
-/// 2026-11-13), where Claude Code loads a linked skill. Copy on Linux until the
-/// symlink check passes there.
-pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(any(windows, target_os = "macos")) {
-    SkillMode::Link
-} else {
-    SkillMode::Copy
-};
+/// Link on Windows (junction), macOS and Linux (symlink). Claude Code load
+/// checks passed on Windows (2026-11-12), macOS and WSL (2026-11-13; ADR 0024).
+pub const DEFAULT_SKILL_MODE: SkillMode =
+    if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+        SkillMode::Link
+    } else {
+        SkillMode::Copy
+    };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationError {

@@ -1,5 +1,9 @@
 //! Encrypted backup sides for secret-bearing agent config ([ADR 0026]).
 //! XChaCha20-Poly1305 from the `chacha20poly1305` crate; no own primitives.
+mod config;
+
+pub use config::{ConfigBackupContext, ConfigBackupSide, ConfigBackupTarget};
+
 use crate::mcp::SecretReader;
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
@@ -89,6 +93,47 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_envelopes_keep_their_original_aad_and_never_cross_versions() {
+        let key = [7u8; 32];
+        let nonce = [3u8; 24];
+        let mut body = Zeroizing::new(b"legacy fake config".to_vec());
+        // Independent construction of the historical format, not the legacy
+        // writer's AAD helper. Keep this literal when adding future versions.
+        let tag = XChaCha20Poly1305::new((&key).into())
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&nonce),
+                b"seiri-backup-v1|1-2-3|4|before",
+                &mut body,
+            )
+            .unwrap();
+        let mut fixture = b"SEIRI-BK1".to_vec();
+        fixture.extend_from_slice(&nonce);
+        fixture.extend_from_slice(&body);
+        fixture.extend_from_slice(&tag);
+        assert_eq!(
+            open(&key, "1-2-3", 4, true, &fixture).unwrap().as_slice(),
+            b"legacy fake config"
+        );
+        assert!(seal(&key, "1-2-3", 4, true, b"legacy fake config")
+            .unwrap()
+            .starts_with(b"SEIRI-BK1"));
+
+        for target in [ConfigBackupTarget::ClaudeMcp, ConfigBackupTarget::CodexMcp] {
+            let context = ConfigBackupContext {
+                target,
+                transaction: "1-2-3",
+                entry_index: 4,
+                side: ConfigBackupSide::Before,
+            };
+            assert_eq!(context.open(&key, &fixture), Err(BackupKeyError));
+            let mut new_side = context.seal(&key, b"new fake config").unwrap();
+            assert_eq!(open(&key, "1-2-3", 4, true, &new_side), Err(BackupKeyError));
+            new_side[..9].copy_from_slice(b"SEIRI-BK1");
+            assert_eq!(open(&key, "1-2-3", 4, true, &new_side), Err(BackupKeyError));
+        }
+    }
 
     #[test]
     fn sealed_sides_round_trip_and_bind_the_record_index_and_side() {

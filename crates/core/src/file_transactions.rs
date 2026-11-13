@@ -1,5 +1,5 @@
 //! Recoverable file-only transactions. No IPC or process access. The only keyring
-//! use is the backup key for encrypted `~/.claude.json` sides (ADR 0026).
+//! use is the backup key for encrypted agent-config sides (ADRs 0026 and 0030).
 use crate::{
     backup_crypto::Vault,
     profile_store::{unique_id, validate_name},
@@ -51,6 +51,8 @@ pub enum TargetFile {
     /// `~/.claude.json` next to the Claude root; only `mcpServers` members change.
     /// Both backup sides are encrypted (ADR 0026).
     McpConfig,
+    /// Fixed Codex `config.toml`; encrypted BK2 sides (ADR 0030).
+    CodexMcpConfig,
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -59,6 +61,7 @@ impl TargetFile {
             Ok(Path::new(folder).join(format!("{name}.md")))
         };
         let path = match self {
+            Self::CodexMcpConfig => return Ok(PathBuf::from("config.toml")),
             Self::McpConfig => return Ok(PathBuf::from(".claude.json")),
             Self::ActivationState => PathBuf::from("activation-state.json"),
             Self::Instructions => PathBuf::from("CLAUDE.md"),
@@ -92,11 +95,14 @@ impl TargetFile {
         }
         Ok(path)
     }
+    fn encrypted(&self) -> bool {
+        matches!(self, Self::McpConfig | Self::CodexMcpConfig)
+    }
     fn limit(&self) -> usize {
         match self {
             Self::ActivationState => MAX_MANIFEST,
             Self::SkillLink { .. } => 80,
-            Self::McpConfig => 1024 * 1024,
+            Self::McpConfig | Self::CodexMcpConfig => 1024 * 1024,
             Self::Skill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
@@ -181,9 +187,19 @@ struct Entry {
     before: Option<usize>,
     after: Option<usize>,
 }
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TransactionAgent {
+    Codex,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<TransactionAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<(u64, u64)>,
     version: u8,
     id: String,
     entries: Vec<Entry>,
@@ -195,6 +211,8 @@ struct Manifest {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<TransactionAgent>,
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<String>,
@@ -215,6 +233,7 @@ pub struct FileTransactions {
     keys: Option<Arc<dyn Vault>>,
     /// Set for a project transaction; targets then resolve below the project folder.
     project: Option<ProjectScope>,
+    codex: Option<codex::CodexScope>,
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
@@ -226,6 +245,7 @@ impl FileTransactions {
             home: None,
             keys: None,
             project: None,
+            codex: None,
         })
     }
 
@@ -290,15 +310,21 @@ impl FileTransactions {
         let after = child(&record, "after", true)?;
         let key = changes
             .iter()
-            .any(|change| change.target == TargetFile::McpConfig)
+            .any(|change| change.target.encrypted())
             .then(|| self.backup_key(true))
             .transpose()?;
         let project = self.project.as_ref().map(|scope| scope.id.clone());
         let manifest = Manifest {
-            version: match (&project, key.is_some()) {
-                (None, _) => 5,
-                (Some(_), false) => 6,
-                (Some(_), true) => 7,
+            agent: self.agent(),
+            identity: self.codex.as_ref().map(|scope| scope.identity),
+            version: if self.codex.is_some() {
+                8
+            } else {
+                match (&project, key.is_some()) {
+                    (None, _) => 5,
+                    (Some(_), false) => 6,
+                    (Some(_), true) => 7,
+                }
             },
             project: project.clone(),
             id: id.clone(),
@@ -332,9 +358,10 @@ impl FileTransactions {
             publish(&record, RELEASED, b"1")?;
         }
         let pointer = serde_json::to_vec(&Pending {
+            agent: self.agent(),
             id: id.clone(),
             project,
-            identity: self.project.as_ref().map(|scope| scope.identity),
+            identity: self.scope_identity(),
         })
         .map_err(|_| TransactionError::Invalid)?;
         publish(&self.seiri, PENDING, &pointer).map_err(|_| TransactionError::RecoveryRequired)?;
@@ -418,14 +445,31 @@ impl FileTransactions {
     }
 
     fn recover_with(&self, skip_mcp: bool) -> Result<Recovery, TransactionError> {
+        // Legacy lost-key routing has no authority to release a Codex record.
+        if skip_mcp && self.codex.is_some() {
+            return Err(TransactionError::Invalid);
+        }
         let _lock = self.lock()?;
         let Some(pending) = self.pending()? else {
             return Ok(Recovery::NothingPending);
         };
-        if pending.project.as_deref() != self.project_id()
-            || pending.identity != self.project.as_ref().map(|scope| scope.identity)
-        {
+        if !self.matches_pending(&pending) {
             return Err(TransactionError::RecoveryRequired);
+        }
+        if self.codex.is_some() {
+            let archive = self
+                .archive(&pending.id)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            if marker(&archive.record, RELEASED)? {
+                self.clean_codex_temporary(&pending.id)?;
+                self.clear_pending()?;
+                return Ok(Recovery::Completed(TransactionRecord {
+                    id: pending.id,
+                    files: 1,
+                }));
+            }
+            // A crash can leave the exclusive temporary name occupied.
+            self.clean_codex_temporary(&pending.id)?;
         }
         let (record, changes) = self
             .load_with(&pending.id, skip_mcp)
@@ -467,7 +511,12 @@ impl FileTransactions {
                         .project
                         .as_deref()
                         .is_some_and(|id| !project::valid_project_id(id))
-                    || pointer.project.is_some() != pointer.identity.is_some()
+                    || match pointer.agent {
+                        None => pointer.project.is_some() != pointer.identity.is_some(),
+                        Some(TransactionAgent::Codex) => {
+                            pointer.project.is_some() || pointer.identity.is_none()
+                        }
+                    }
                 {
                     return Err(TransactionError::RecoveryRequired);
                 }
@@ -493,7 +542,7 @@ impl FileTransactions {
             .manifest
             .entries
             .iter()
-            .any(|entry| entry.target == TargetFile::McpConfig)
+            .any(|entry| entry.target.encrypted())
         {
             return Ok(false);
         }
@@ -538,6 +587,10 @@ impl FileTransactions {
         Ok(())
     }
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
+        self.admit_target(target)?;
+        if *target == TargetFile::CodexMcpConfig {
+            return self.read_codex();
+        }
         if let TargetFile::SkillLink { name } = target {
             if self.project.is_some() {
                 return Err(TransactionError::Invalid);
@@ -564,11 +617,15 @@ impl FileTransactions {
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
+        self.admit_target(target)?;
         if let TargetFile::SkillLink { name } = target {
             if self.project.is_some() {
                 return Err(TransactionError::Invalid);
             }
             return self.write_link(name, bytes);
+        }
+        if *target == TargetFile::CodexMcpConfig {
+            return self.write_codex_with(bytes, expected, || {});
         }
         let guard = || self.check_target(target, expected);
         if *target == TargetFile::McpConfig {
@@ -719,14 +776,17 @@ impl FileTransactions {
         let archive = self.archive(id)?;
         let mut changes = Vec::new();
         for (index, entry) in archive.manifest.entries.iter().enumerate() {
-            if skip_mcp && entry.target == TargetFile::McpConfig {
+            if skip_mcp && entry.target.encrypted() {
                 continue;
             }
-            changes.push(FileChange {
+            let mut change = FileChange {
                 target: entry.target.clone(),
                 expected: archive.side(index, true, &entry.target)?,
-                replacement: archive.side(index, false, &entry.target)?,
-            });
+                replacement: None,
+            };
+            // FileChange zeroizes the first side if reading the second side fails.
+            change.replacement = archive.side(index, false, &entry.target)?;
+            changes.push(change);
         }
         Ok((archive.record, changes))
     }
@@ -755,18 +815,14 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1..=7)
-            || (manifest.version >= 6) != manifest.project.is_some()
-            || manifest.project.as_deref() != self.project_id()
-            || manifest.id != id
-            || manifest.entries.is_empty()
-            || manifest.entries.len() > MAX_FILES
-        {
+        self.validate_manifest_scope(&manifest)?;
+        if manifest.id != id || manifest.entries.is_empty() || manifest.entries.len() > MAX_FILES {
             return Err(TransactionError::Invalid);
         }
         let mut total = 0usize;
         let mut targets = Vec::new();
         for entry in &manifest.entries {
+            self.admit_target(&entry.target)?;
             if (manifest.version == 1 && entry.target == TargetFile::ActivationState)
                 || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
                 || (manifest.version < 4 && entry.target == TargetFile::Settings)
@@ -824,7 +880,7 @@ impl TransactionArchive {
             return Err(TransactionError::Invalid);
         }
         let length = if before { entry.before } else { entry.after };
-        let sealed = *target == TargetFile::McpConfig;
+        let sealed = target.encrypted();
         length
             .map(|length| {
                 let dir = child(&self.record, if before { "before" } else { "after" }, false)?;
@@ -835,7 +891,7 @@ impl TransactionArchive {
                     return Err(TransactionError::Invalid);
                 }
                 if sealed {
-                    let plain = self.open_side(index, before, &bytes)?;
+                    let plain = self.open_side(index, before, target, &bytes)?;
                     if plain.len() != length {
                         return Err(TransactionError::Invalid);
                     }
@@ -946,6 +1002,7 @@ fn validate_paths(paths: &[PathBuf]) -> Result<(), TransactionError> {
     Ok(())
 }
 
+mod codex;
 mod mcp_config;
 mod project;
 use crate::backup_crypto::OVERHEAD;

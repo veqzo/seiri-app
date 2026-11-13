@@ -55,6 +55,9 @@ impl FileTransactions {
     /// every scope was released; a repeated release finds no MCP ownership and ends here.
     pub(crate) fn release_mcp_marker(&self) -> Result<(), TransactionError> {
         let _lock = self.lock()?;
+        if self.has_pending()? {
+            return Err(TransactionError::RecoveryRequired);
+        }
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
@@ -123,6 +126,7 @@ impl TransactionArchive {
         &self,
         index: usize,
         before: bool,
+        target: &TargetFile,
         sealed: &[u8],
     ) -> Result<Vec<u8>, TransactionError> {
         let key = match self.key.get() {
@@ -135,8 +139,16 @@ impl TransactionArchive {
                 self.key.get_or_init(|| key)
             }
         };
-        let mut plain = backup_crypto::open(key, &self.id, index, before, sealed)
-            .map_err(|_| TransactionError::Invalid)?;
+        let mut plain = if *target == TargetFile::CodexMcpConfig {
+            backup_crypto::ConfigBackupContext::open(
+                &codex_context(&self.id, index, before),
+                key,
+                sealed,
+            )
+        } else {
+            backup_crypto::open(key, &self.id, index, before, sealed)
+        }
+        .map_err(|_| TransactionError::Invalid)?;
         Ok(std::mem::take(&mut *plain))
     }
 }
@@ -150,11 +162,28 @@ pub(super) fn stored<'a>(
     target: &TargetFile,
     bytes: &'a [u8],
 ) -> Result<Cow<'a, [u8]>, TransactionError> {
-    if *target != TargetFile::McpConfig {
+    if !target.encrypted() {
         return Ok(Cow::Borrowed(bytes));
     }
     let key = key.ok_or(TransactionError::Keyring)?;
-    let mut sealed = backup_crypto::seal(key, id, index, before, bytes)
-        .map_err(|_| TransactionError::Unavailable)?;
+    let mut sealed = if *target == TargetFile::CodexMcpConfig {
+        codex_context(id, index, before).seal(key, bytes)
+    } else {
+        backup_crypto::seal(key, id, index, before, bytes)
+    }
+    .map_err(|_| TransactionError::Unavailable)?;
     Ok(Cow::Owned(std::mem::take(&mut *sealed)))
+}
+
+fn codex_context(id: &str, index: usize, before: bool) -> backup_crypto::ConfigBackupContext<'_> {
+    backup_crypto::ConfigBackupContext {
+        target: backup_crypto::ConfigBackupTarget::CodexMcp,
+        transaction: id,
+        entry_index: index,
+        side: if before {
+            backup_crypto::ConfigBackupSide::Before
+        } else {
+            backup_crypto::ConfigBackupSide::After
+        },
+    }
 }

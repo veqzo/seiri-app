@@ -32,6 +32,7 @@ impl Fixture {
         self.file(
             "seiri/activation-pending.json",
             serde_json::to_vec(&Pending {
+                agent: None,
                 id: id.into(),
                 project: None,
                 identity: None,
@@ -500,6 +501,7 @@ fn pending_publication_interruption_keeps_a_single_link_and_recovers() {
     fs::remove_file(f.0.join("claude/commands/new.md")).unwrap();
     let store = f.store();
     let pointer = serde_json::to_vec(&Pending {
+        agent: None,
         id: record.id.clone(),
         project: None,
         identity: None,
@@ -852,3 +854,5 @@ fn a_lost_key_never_creates_a_second_key_and_recovery_skips_the_mcp_file() {
     );
     assert!(f.0.join("seiri/backup-key-in-use").exists());
 }
+
+mod codex;

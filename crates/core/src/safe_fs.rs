@@ -79,6 +79,11 @@ pub(crate) fn read_mcp_config(home: &Dir) -> io::Result<zeroize::Zeroizing<Vec<u
     read_checked(home, Path::new(".claude.json"), 1024 * 1024)
 }
 
+/// Fixed Codex config reader; content remains zeroized on failed reads.
+pub(crate) fn read_codex_config(root: &Dir) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    read_checked(root, Path::new("config.toml"), 1024 * 1024)
+}
+
 fn read_checked(root: &Dir, path: &Path, limit: usize) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     let parent = open_dir(root, path.parent().ok_or_else(invalid)?)?;
     let name = path.file_name().ok_or_else(invalid)?;

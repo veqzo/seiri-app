@@ -164,7 +164,14 @@ impl FileTransactions {
 
     /// The pending record's project, so recovery can open the right scope.
     pub(crate) fn pending_project(&self) -> Result<Option<String>, TransactionError> {
-        Ok(self.pending()?.and_then(|pending| pending.project))
+        let pending = self.pending()?;
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.agent.is_some())
+        {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        Ok(pending.and_then(|pending| pending.project))
     }
 
     /// Runs `check` under the lock, right before the transaction starts.
@@ -180,6 +187,9 @@ impl FileTransactions {
     }
 
     pub(super) fn check_scope(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
+        for change in changes {
+            self.admit_target(&change.target)?;
+        }
         if self.project.is_some()
             && changes.iter().any(|change| match change.target {
                 TargetFile::SkillLink { .. } => true,
@@ -202,6 +212,10 @@ impl FileTransactions {
         target: &TargetFile,
         create: bool,
     ) -> Result<Option<(Dir, PathBuf)>, TransactionError> {
+        self.admit_target(target)?;
+        if *target == TargetFile::CodexMcpConfig {
+            return Err(TransactionError::Invalid);
+        }
         let path = target.path()?;
         let Some(scope) = &self.project else {
             let root = if *target == TargetFile::ActivationState {
@@ -227,7 +241,9 @@ impl FileTransactions {
             TargetFile::Agent { .. } | TargetFile::Command { .. } | TargetFile::Skill { .. } => {
                 Ok(self.claude_folder(create)?.map(|dir| (dir, path)))
             }
-            TargetFile::SkillLink { .. } | TargetFile::McpConfig => Err(TransactionError::Invalid),
+            TargetFile::SkillLink { .. } | TargetFile::McpConfig | TargetFile::CodexMcpConfig => {
+                Err(TransactionError::Invalid)
+            }
         }
     }
 
@@ -282,6 +298,9 @@ impl FileTransactions {
         changes: &[FileChange],
         id: &str,
     ) -> Result<(), TransactionError> {
+        if self.codex.is_some() {
+            return self.clean_codex_temporary(id);
+        }
         if self.project.is_none() {
             return Ok(());
         }

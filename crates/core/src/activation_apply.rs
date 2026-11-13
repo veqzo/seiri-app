@@ -712,7 +712,10 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
             for file in &state.files {
                 if matches!(
                     file.target,
-                    TargetFile::ActivationState | TargetFile::Settings | TargetFile::McpConfig
+                    TargetFile::ActivationState
+                        | TargetFile::Settings
+                        | TargetFile::McpConfig
+                        | TargetFile::CodexMcpConfig
                 ) || (state.version == 1 && matches!(file.target, TargetFile::SkillLink { .. }))
                     || file.index >= 4096
                     || file.baseline.index >= 4096

@@ -61,6 +61,13 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/file_transactions/codex.rs",
+    {
+      reason: "Self::open opens guarded roots; exclusive fixed Codex temporary creation; content reads use safe_fs",
+      allow: [String.raw`::open\s*\(`, String.raw`\.open(_with)?\s*\(`],
+    },
+  ],
+  [
     "crates/core/src/file_transactions/mcp_config.rs",
     {
       reason: "backup_crypto::open decrypts bytes in memory; ~/.claude.json reads use safe_fs",

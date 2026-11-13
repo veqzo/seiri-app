@@ -16,6 +16,7 @@ import { Projects } from "@/components/projects";
 import { useProjects } from "@/lib/projects";
 import { Library as LibraryPage } from "@/components/library";
 import { useLibrary } from "@/lib/library";
+import { useTrayNavigation } from "@/lib/tray";
 import { Doctor } from "@/components/doctor";
 import { FirstRun } from "@/components/first-run";
 import { standardProfile, useSetupDetection } from "@/lib/first-run";
@@ -42,6 +43,20 @@ export function App() {
     "profiles",
   );
   const [editing, setEditing] = useState(false);
+  // A tray request remounts Profiles with that profile's preview open.
+  const [trayPreview, setTrayPreview] = useState<{ id: number; name: string } | null>(null);
+  // The tray only navigates. A running edit, preview or write is never interrupted.
+  useTrayNavigation((target) => {
+    if (editing) return;
+    if (target.kind === "doctor") {
+      setPage("doctor");
+    } else {
+      profiles.select(target.name);
+      setPage("profiles");
+      setEditing(true);
+      setTrayPreview((current) => ({ id: (current?.id ?? 0) + 1, name: target.name }));
+    }
+  });
   // Decided once per start (docs/p1-first-run.md, "Trigger").
   const [firstRun, setFirstRun] = useState<"pending" | "detect" | "show" | "done">(
     "pending",
@@ -234,6 +249,8 @@ export function App() {
             model={profiles}
             library={library}
             onEditingChange={setEditing}
+            key={trayPreview?.id ?? 0}
+            initialPreview={trayPreview?.name}
           />
         ) : page === "projects" ? (
           <Projects

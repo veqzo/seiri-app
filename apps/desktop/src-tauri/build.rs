@@ -27,6 +27,7 @@ fn main() {
             "apply_project_activation",
             "undo_project_activation",
             "release_project_activation",
+            "take_tray_navigation",
         ]),
     ))
     .expect("failed to build Tauri permissions");

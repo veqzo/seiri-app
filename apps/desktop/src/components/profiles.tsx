@@ -64,14 +64,17 @@ export function Profiles({
   library,
   project,
   onEditingChange,
+  initialPreview,
 }: {
   model: ProfilesModel;
   project?: ProjectScope;
   library: LibraryModel;
   onEditingChange: (editing: boolean) => void;
+  /** Profile whose activation preview opens at mount, for a tray request. */
+  initialPreview?: string;
 }) {
   const [editingName, setEditingName] = useState<string | null>(null);
-  const [previewName, setPreviewName] = useState<string | null>(null);
+  const [previewName, setPreviewName] = useState<string | null>(initialPreview ?? null);
   const previewButton = useRef<HTMLButtonElement>(null);
   const restorePreviewFocus = useRef(false);
   const [form, setForm] = useState<{

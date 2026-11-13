@@ -74,7 +74,15 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-apply-project-activation",
     "allow-undo-project-activation",
     "allow-release-project-activation",
+    "allow-take-tray-navigation",
   ]);
+  // The tray is native: the webview gets no tray, menu, window, event or shell permission.
+  assert.ok(
+    capability.permissions.every((permission) =>
+      /^allow-[a-z-]+$/.test(permission) &&
+      !/tray-icon|menu|window|event|shell|opener|process/.test(permission.replace("take-tray-navigation", "")),
+    ),
+  );
   assert.equal(config.app.withGlobalTauri, false);
   assert.equal(config.app.windows[0].decorations, true);
   assert.equal(config.plugins, undefined);

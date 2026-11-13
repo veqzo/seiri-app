@@ -13,6 +13,10 @@ mod profiles;
 mod projects;
 #[cfg(feature = "startup-bench")]
 mod startup_bench;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod tray;
+#[cfg(any(windows, target_os = "macos"))]
+mod tray_native;
 
 use tauri::Manager;
 
@@ -30,11 +34,22 @@ fn main() {
             app.manage(activation::ActivationState::default());
             let home = activation::home(app.handle())?;
             app.manage(profiles::ProfileState::new(home.join(".seiri"), home));
+            app.manage(tray::Navigation::default());
+            #[cfg(any(windows, target_os = "macos"))]
+            tray_native::install(app.handle());
             #[cfg(feature = "activation-smoke")]
             app.get_webview_window("main")
                 .ok_or("Missing smoke window")?
                 .set_title("Seiri · Activation test")?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(any(windows, target_os = "macos"))]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Focused(false)) {
+                tray_native::refresh(window.app_handle());
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             profiles::list_profiles,
@@ -63,6 +78,7 @@ fn main() {
             projects::apply_project_activation,
             projects::undo_project_activation,
             projects::release_project_activation,
+            tray::take_tray_navigation,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Seiri");

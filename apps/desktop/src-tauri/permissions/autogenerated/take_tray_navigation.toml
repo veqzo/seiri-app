@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-tray-navigation"
+description = "Enables the take_tray_navigation command without any pre-configured scope."
+commands.allow = ["take_tray_navigation"]
+
+[[permission]]
+identifier = "deny-take-tray-navigation"
+description = "Denies the take_tray_navigation command without any pre-configured scope."
+commands.deny = ["take_tray_navigation"]

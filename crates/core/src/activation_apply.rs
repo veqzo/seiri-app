@@ -34,9 +34,10 @@ pub enum SkillMode {
     Copy,
     Link,
 }
-/// Link on Windows, where Claude Code loads a junctioned skill (checked
-/// 2026-11-12). Copy on Unix until the symlink check passes.
-pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(windows) {
+/// Link on Windows (junction, checked 2026-11-12) and macOS (symlink, checked
+/// 2026-11-13), where Claude Code loads a linked skill. Copy on Linux until the
+/// symlink check passes there.
+pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(any(windows, target_os = "macos")) {
     SkillMode::Link
 } else {
     SkillMode::Copy

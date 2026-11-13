@@ -56,8 +56,13 @@ impl ProjectStore {
 
     /// `folder` comes from the native folder dialog, never from IPC.
     pub fn register(&self, folder: &Path) -> Result<ProjectSummary, StoreError> {
-        let path = self.checked_folder(folder, None)?;
         let projects = self.projects_directory(true)?;
+        // Under the lock, two registrations of one folder cannot both pass the duplicate check.
+        let _lock = self.lock()?;
+        if fs::read_dir(&projects).map_err(io)?.count() >= MAX_PROJECTS {
+            return Err(StoreError::Limit);
+        }
+        let path = self.checked_folder(folder, None)?;
         let id = new_id()?;
         let directory = projects.join(&id);
         fs::create_dir(&directory).map_err(io)?;
@@ -362,13 +367,30 @@ fn inside(path: &Path, parent: &Path) -> bool {
     path.ancestors().any(|ancestor| same(ancestor, parent))
 }
 
-#[cfg(unix)]
+/// Device and inode on Unix, volume serial and file index on Windows, read from an open handle.
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    use cap_fs_ext::MetadataExt;
+    let metadata = safe_fs::open_root(path).ok()?.dir_metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
-fn file_identity(_: &Path) -> Option<(u64, u64)> {
-    None
+#[cfg(test)]
+mod tests {
+    use super::file_identity;
+
+    #[test]
+    fn file_identity_names_the_folder_not_the_spelling() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("seiri-identity-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let a = file_identity(&root.join("a"));
+        assert!(a.is_some());
+        assert_eq!(a, file_identity(&root.join("a")));
+        assert_ne!(a, file_identity(&root.join("b")));
+        assert_eq!(file_identity(&root.join("missing")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

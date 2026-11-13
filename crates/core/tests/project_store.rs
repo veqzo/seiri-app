@@ -333,3 +333,19 @@ fn a_linked_claude_root_still_protects_its_target() {
         Err(StoreError::ProtectedFolder)
     );
 }
+
+#[test]
+fn the_entry_limit_blocks_registration_but_not_the_listing() {
+    let fixture = Fixture::new();
+    let projects = fixture.seiri().join("projects");
+    for index in 0..512 {
+        fs::create_dir_all(projects.join(format!("junk-{index}"))).unwrap();
+    }
+    assert_eq!(
+        fixture.store().register(&fixture.folder("app")),
+        Err(StoreError::Limit)
+    );
+    let listing = fixture.store().list().unwrap();
+    assert!(listing.projects.is_empty());
+    assert_eq!(listing.skipped, 512);
+}

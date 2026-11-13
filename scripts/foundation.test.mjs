@@ -66,6 +66,14 @@ test("production shell permits only local IPC and scoped profile commands", asyn
     "allow-release-mcp-ownership",
     "allow-run-doctor",
     "allow-detect-setup",
+    "allow-list-projects",
+    "allow-register-project",
+    "allow-relink-project",
+    "allow-unregister-project",
+    "allow-preview-project-activation",
+    "allow-apply-project-activation",
+    "allow-undo-project-activation",
+    "allow-release-project-activation",
   ]);
   assert.equal(config.app.withGlobalTauri, false);
   assert.equal(config.app.windows[0].decorations, true);

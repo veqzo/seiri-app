@@ -24,7 +24,7 @@ use std::{
 mod mcp;
 mod project;
 mod release;
-pub use project::{prepare_project, release_project, undo_project};
+pub use project::{active_profile, pending_scope, prepare_project, release_project, undo_project};
 pub use release::{release_mcp, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;
@@ -171,6 +171,8 @@ pub struct ActivationView {
     pub managed_files: usize,
     pub running_sessions: usize,
     pub sessions_unverified: bool,
+    /// Project scope only: names that another scope also uses (ADR 0027). Never blocks.
+    pub shadowing: Vec<String>,
 }
 impl ActivationView {
     fn empty() -> Self {
@@ -186,6 +188,7 @@ impl ActivationView {
             managed_files: 0,
             running_sessions: 0,
             sessions_unverified: false,
+            shadowing: vec![],
         }
     }
 }

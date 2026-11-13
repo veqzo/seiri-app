@@ -12,6 +12,7 @@ pub mod mcp;
 mod mcp_overlay;
 pub mod profile_store;
 pub mod profiles;
+mod project_shadowing;
 pub mod project_store;
 mod safe_fs;
 mod secret_scan;

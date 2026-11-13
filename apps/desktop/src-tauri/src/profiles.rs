@@ -1,6 +1,7 @@
 use seiri_core::{
     profile_store::ProfileStore,
     profiles::{ProfileReferences, ProfileSummary},
+    project_store::ProjectStore,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,10 +9,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub struct ProfileState(Arc<Mutex<ProfileStore>>);
+/// The global profile store and the project registry. One mutex serializes all profile
+/// and project operations of this process; the core lock covers other processes.
+pub struct ProfileState {
+    global: Arc<Mutex<ProfileStore>>,
+    pub(crate) projects: Arc<ProjectStore>,
+}
 impl ProfileState {
-    pub fn new(root: PathBuf) -> Self {
-        Self(Arc::new(Mutex::new(ProfileStore::new(root))))
+    pub fn new(root: PathBuf, home: PathBuf) -> Self {
+        Self {
+            global: Arc::new(Mutex::new(ProfileStore::new(root.clone()))),
+            projects: Arc::new(ProjectStore::new(root, home)),
+        }
     }
 }
 
@@ -51,19 +60,35 @@ pub struct Listing {
     skipped: usize,
 }
 
+const STORE_ERROR: &str = "Profile storage is unavailable. Restart Seiri.";
+
 pub(crate) async fn run<T: Send + 'static>(
     state: &ProfileState,
     operation: impl FnOnce(&ProfileStore) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let store = Arc::clone(&state.0);
+    run_in(state, None, move |store, _| operation(store)).await
+}
+
+/// Runs `operation` on the global store, or on the store of the registered `project`.
+pub(crate) async fn run_in<T: Send + 'static>(
+    state: &ProfileState,
+    project: Option<String>,
+    operation: impl FnOnce(&ProfileStore, &ProjectStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let global = Arc::clone(&state.global);
+    let projects = Arc::clone(&state.projects);
     tauri::async_runtime::spawn_blocking(move || {
-        let store = store
-            .lock()
-            .map_err(|_| "Profile storage is unavailable. Restart Seiri.".to_string())?;
-        operation(&store)
+        let store = global.lock().map_err(|_| STORE_ERROR.to_string())?;
+        match project {
+            None => operation(&store, &projects),
+            Some(id) => {
+                let scoped = projects.profiles(&id).map_err(|error| error.to_string())?;
+                operation(&scoped, &projects)
+            }
+        }
     })
     .await
-    .map_err(|_| "Profile storage is unavailable. Restart Seiri.".to_string())?
+    .map_err(|_| STORE_ERROR.to_string())?
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,9 +127,10 @@ impl From<References> for ProfileReferences {
 #[tauri::command]
 pub async fn load_profile_references(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
 ) -> Result<References, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         store
             .load(&name)
             .map(|document| document.summary().references().into())
@@ -125,9 +151,10 @@ pub struct Estimate {
 #[tauri::command]
 pub async fn estimate_profile_tokens(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
 ) -> Result<Estimate, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         let document = store.load(&name).map_err(|error| error.to_string())?;
         seiri_core::token_estimate::estimate(&store.library(), document.summary())
             .map(|estimate| Estimate {
@@ -144,11 +171,12 @@ pub async fn estimate_profile_tokens(
 #[tauri::command]
 pub async fn save_profile_references(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
     expected: References,
     references: References,
 ) -> Result<Summary, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         store
             .save_references(&name, &expected.into(), &references.into())
             .map(Summary::from)
@@ -158,8 +186,11 @@ pub async fn save_profile_references(
 }
 
 #[tauri::command]
-pub async fn list_profiles(state: tauri::State<'_, ProfileState>) -> Result<Listing, String> {
-    run(&state, |store| {
+pub async fn list_profiles(
+    state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
+) -> Result<Listing, String> {
+    run_in(&state, project, |store, _| {
         store
             .list()
             .map(|listing| Listing {
@@ -173,9 +204,10 @@ pub async fn list_profiles(state: tauri::State<'_, ProfileState>) -> Result<List
 #[tauri::command]
 pub async fn create_profile(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
 ) -> Result<Summary, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         store
             .create(&name)
             .map(Summary::from)
@@ -186,10 +218,11 @@ pub async fn create_profile(
 #[tauri::command]
 pub async fn rename_profile(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
     new_name: String,
 ) -> Result<Summary, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         store
             .rename(&name, &new_name)
             .map(Summary::from)
@@ -200,10 +233,11 @@ pub async fn rename_profile(
 #[tauri::command]
 pub async fn duplicate_profile(
     state: tauri::State<'_, ProfileState>,
+    project: Option<String>,
     name: String,
     new_name: String,
 ) -> Result<Summary, String> {
-    run(&state, move |store| {
+    run_in(&state, project, move |store, _| {
         store
             .duplicate(&name, &new_name)
             .map(Summary::from)

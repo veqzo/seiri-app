@@ -7,11 +7,30 @@ import type { LibraryModel } from "@/lib/library";
 import {
   formatTokens,
   storageError,
+  useEstimate,
   useTokenEstimate,
   type EstimateState,
   type ProfileAction,
   type ProfilesModel,
 } from "@/lib/profiles";
+
+/** A registered project whose profiles this view shows (ADR 0027). */
+export interface ProjectScope {
+  id: string;
+  name: string;
+  /** Name of the active global profile, for the token sum. */
+  globalProfile: string | null;
+}
+
+function ProjectTokens({ project, state }: { project: ProjectScope; state: EstimateState }) {
+  const global = useEstimate(project.globalProfile, "global", undefined);
+  if (state.status !== "ready") return <dd>{state.status === "loading" ? "Calculating…" : "Not available."}</dd>;
+  const own = state.estimate.startup;
+  if (!project.globalProfile) return <dd>Project {formatTokens(own)} · No active global profile · Total {formatTokens(own)}</dd>;
+  if (global.status !== "ready") return <dd>Project {formatTokens(own)} · Global {global.status === "loading" ? "calculating…" : "not available"} ({project.globalProfile})</dd>;
+  const other = global.estimate.startup;
+  return <dd>Project {formatTokens(own)} · Global {formatTokens(other)} ({project.globalProfile}) · Total {formatTokens(own + other)}</dd>;
+}
 
 function EstimateFacts({ state }: { state: EstimateState }) {
   if (state.status === "loading") return <dd>Calculating…</dd>;
@@ -43,9 +62,11 @@ function EstimateFacts({ state }: { state: EstimateState }) {
 export function Profiles({
   model,
   library,
+  project,
   onEditingChange,
 }: {
   model: ProfilesModel;
+  project?: ProjectScope;
   library: LibraryModel;
   onEditingChange: (editing: boolean) => void;
 }) {
@@ -64,7 +85,8 @@ export function Profiles({
   const nameInput = useRef<HTMLInputElement>(null);
   const restoreFocus = useRef(false);
   const { selected, loading, saving, available, loadError } = model;
-  const estimate = useTokenEstimate(available ? selected : null);
+  const estimate = useTokenEstimate(available ? selected : null, project?.id);
+  const Heading = project ? "h2" : "h1";
   const busy = loading || saving;
 
   useLayoutEffect(() => {
@@ -120,8 +142,8 @@ export function Profiles({
     <>
       <div className="page-heading">
         <div>
-          <h1>Profiles</h1>
-          <p>Skills, MCP servers and instructions, organized by task.</p>
+          <Heading>{project ? "Project profiles" : "Profiles"}</Heading>
+          <p>{project ? "Personal Claude Code setups for this project folder." : "Skills, MCP servers and instructions, organized by task."}</p>
         </div>
         <Button
           ref={newButton}
@@ -174,18 +196,19 @@ export function Profiles({
         <p className="profile-notice" role="status">
           {model.skipped} profile{" "}
           {model.skipped === 1 ? "file was" : "files were"} skipped. Check
-          invalid files or links in ~/.seiri/profiles, then reload.
+          invalid files or links in {project ? `~/.seiri/projects/${project.id}/profiles` : "~/.seiri/profiles"}, then reload.
         </p>
       )}
       <section
         className="profile-region"
-        aria-label="Profiles"
+        aria-label={project ? "Project profiles" : "Profiles"}
         tabIndex={0}
         aria-busy={busy}
       >
         {editingName ? (
           <ProfileEditor
             name={editingName}
+            project={project?.id}
             library={library}
             onClose={closeEditor}
             onSaved={(summary) => {
@@ -278,7 +301,7 @@ export function Profiles({
             <p>Retry loading before you change a profile.</p>
           </div>
         ) : previewName ? (
-          <ActivationPreview name={previewName} onClose={() => {
+          <ActivationPreview name={previewName} project={project} onClose={() => {
             restorePreviewFocus.current = true;
             setPreviewName(null);
             onEditingChange(false);
@@ -288,7 +311,7 @@ export function Profiles({
             <div className="profile-detail-heading">
               <div>
                 <h2 title={selected.name}>{selected.name}</h2>
-                <p>Global profile · Saved locally</p>
+                <p>{project ? `Project profile · ${project.name}` : "Global profile"} · Saved locally</p>
               </div>
               <div className="profile-actions">
                 <Button
@@ -371,6 +394,10 @@ export function Profiles({
                 <dt>Token estimate</dt>
                 <EstimateFacts state={estimate} />
               </div>
+              {project && <div>
+                <dt>Session start with global</dt>
+                <ProjectTokens project={project} state={estimate} />
+              </div>}
             </dl>
             <p className="profile-notice">
               Edit contents to select library items. Preview activation to review

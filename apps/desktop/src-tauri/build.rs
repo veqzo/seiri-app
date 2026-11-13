@@ -19,6 +19,14 @@ fn main() {
             "release_mcp_ownership",
             "run_doctor",
             "detect_setup",
+            "list_projects",
+            "register_project",
+            "relink_project",
+            "unregister_project",
+            "preview_project_activation",
+            "apply_project_activation",
+            "undo_project_activation",
+            "release_project_activation",
         ]),
     ))
     .expect("failed to build Tauri permissions");

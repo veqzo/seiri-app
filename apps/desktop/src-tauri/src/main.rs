@@ -10,6 +10,7 @@ mod doctor;
 mod first_run;
 mod library;
 mod profiles;
+mod projects;
 #[cfg(feature = "startup-bench")]
 mod startup_bench;
 
@@ -24,11 +25,11 @@ fn main() {
     let builder = builder.plugin(startup_bench::plugin(started));
 
     builder
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.manage(activation::ActivationState::default());
-            app.manage(profiles::ProfileState::new(
-                activation::home(app.handle())?.join(".seiri"),
-            ));
+            let home = activation::home(app.handle())?;
+            app.manage(profiles::ProfileState::new(home.join(".seiri"), home));
             #[cfg(feature = "activation-smoke")]
             app.get_webview_window("main")
                 .ok_or("Missing smoke window")?
@@ -54,6 +55,14 @@ fn main() {
             library::preview_library_item,
             library::import_claude_library,
             library::import_claude_mcp,
+            projects::list_projects,
+            projects::register_project,
+            projects::relink_project,
+            projects::unregister_project,
+            projects::preview_project_activation,
+            projects::apply_project_activation,
+            projects::undo_project_activation,
+            projects::release_project_activation,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Seiri");

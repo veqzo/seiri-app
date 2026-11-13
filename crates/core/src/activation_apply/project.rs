@@ -154,6 +154,22 @@ fn plan(
         ".claude/settings.local.json",
     )?;
     list_new_folders(&transactions, &changes, view)?;
+    let keys: Vec<String> = view
+        .settings
+        .iter()
+        .filter(|row| row.next.is_some())
+        .map(|row| row.key.clone())
+        .collect();
+    let summary = document.summary();
+    view.shadowing = crate::project_shadowing::warnings(
+        claude,
+        &scope.path,
+        &crate::project_shadowing::ProjectItems {
+            skills: &summary.skills,
+            agents: &summary.agents,
+            settings: &keys,
+        },
+    );
     view.managed_files = files.len();
     let state = ManagedState {
         version: 4,
@@ -184,6 +200,11 @@ fn plan(
 }
 
 impl PreparedActivation {
+    /// The project ID of a project plan; `None` for a global plan.
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_ref().map(|scope| scope.id.as_str())
+    }
+
     /// Applies a project plan. The registration and the folder ID are checked again
     /// under the transaction lock, and each file step checks the folder ID.
     pub fn apply_project(
@@ -255,6 +276,31 @@ pub(super) fn recover(seiri: &Path, claude: &Path, project: &str) -> Result<(), 
         .recover()
         .map(|_| ())
         .map_err(Into::into)
+}
+
+/// The active profile of one scope for display: `None` is the global scope.
+pub fn active_profile(
+    seiri: &Path,
+    claude: &Path,
+    project: Option<&str>,
+) -> Result<Option<String>, ActivationError> {
+    let bytes = match project {
+        Some(id) => FileTransactions::project_state(seiri, claude, id)?,
+        None => FileTransactions::open(seiri, claude)?.read(&TargetFile::ActivationState)?,
+    };
+    Ok(parse_state(bytes.as_deref())?.map(|state| state.profile))
+}
+
+/// The scope of a pending record: `Some(None)` is global, `Some(Some(id))` a project.
+pub fn pending_scope(
+    seiri: &Path,
+    claude: &Path,
+) -> Result<Option<Option<String>>, ActivationError> {
+    let transactions = FileTransactions::open(seiri, claude)?;
+    if !transactions.has_pending()? {
+        return Ok(None);
+    }
+    Ok(Some(transactions.pending_project()?))
 }
 
 /// Lets Seiri forget a project activation that it cannot recover or undo, for example

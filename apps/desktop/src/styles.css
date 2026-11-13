@@ -374,7 +374,35 @@ h1 {
   flex-wrap: wrap;
   gap: 8px 16px;
 }
-.activation-row-heading .library-name {
+.activation-row-heading .project-list {
+  max-height: 240px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs-token);
+}
+.library-row.project-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.project-row-text {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.project-name {
+  color: var(--foreground);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-path {
+  color: var(--muted-foreground);
+  font-size: var(--font-size-caption);
+}
+.project-row-pills {
+  display: flex;
+  gap: 6px;
+}
+.library-name {
   flex: 1;
   min-width: 0;
 }

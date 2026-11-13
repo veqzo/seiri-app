@@ -594,3 +594,50 @@ fn a_folder_swapped_for_a_link_after_the_plan_gets_no_write() {
     assert!(!f.state().exists());
     assert!(!f.seiri().join("activation-pending.json").exists());
 }
+
+#[test]
+fn the_preview_warns_about_shadowing_and_still_plans() {
+    let f = Fixture::new();
+    f.profile("dev", "skills=['review']\nagents=['tester']");
+    f.library("skills/review/SKILL.md", "---\nname: review\n---\nreview");
+    f.library("agents/tester.md", "---\nname: tester\n---\ntest");
+    f.file(&f.claude().join("skills/review/SKILL.md"), "personal");
+    f.file(&f.claude().join("agents/tester.md"), "personal");
+    let draft = f.draft("dev");
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    assert!(draft.plan.is_some());
+    assert_eq!(draft.view.shadowing.len(), 2, "{:?}", draft.view.shadowing);
+    assert!(draft.view.shadowing[0].contains("`review`"));
+    assert!(draft.view.shadowing[1].contains("`tester`"));
+}
+
+#[test]
+fn active_profile_and_pending_scope_are_read_per_scope() {
+    let f = Fixture::new();
+    let read = |project: Option<&str>| {
+        activation_apply::active_profile(&f.seiri(), &f.claude(), project).unwrap()
+    };
+    assert_eq!(read(Some(&f.project)), None);
+    assert_eq!(read(None), None);
+    f.profile("dev", "commands=['check']");
+    f.library("commands/check.md", "check");
+    let id = f.apply("dev");
+    assert_eq!(read(Some(&f.project)).as_deref(), Some("dev"));
+    assert_eq!(read(None), None);
+    assert_eq!(
+        activation_apply::active_profile(&f.seiri(), &f.claude(), Some("../x")),
+        Err(ActivationError::Unavailable)
+    );
+    assert_eq!(
+        activation_apply::pending_scope(&f.seiri(), &f.claude()),
+        Ok(None)
+    );
+    f.file(
+        &f.seiri().join("activation-pending.json"),
+        f.pointer(&id, identity(&f.app())),
+    );
+    assert_eq!(
+        activation_apply::pending_scope(&f.seiri(), &f.claude()),
+        Ok(Some(Some(f.project.clone())))
+    );
+}

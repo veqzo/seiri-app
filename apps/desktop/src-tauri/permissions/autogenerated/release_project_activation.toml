@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-release-project-activation"
+description = "Enables the release_project_activation command without any pre-configured scope."
+commands.allow = ["release_project_activation"]
+
+[[permission]]
+identifier = "deny-release-project-activation"
+description = "Denies the release_project_activation command without any pre-configured scope."
+commands.deny = ["release_project_activation"]

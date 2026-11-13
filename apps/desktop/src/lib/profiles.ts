@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 export interface ProfileSummary {
   name: string;
-  scope: "global";
+  scope: "global" | "project";
   targets: string[];
   skills: number;
   agents: number;
@@ -17,7 +17,8 @@ interface Listing {
 }
 export type ProfileAction = "create" | "rename" | "duplicate";
 
-export function useProfiles() {
+/** `project` is a registered project ID; without it the hook uses the global profiles. */
+export function useProfiles(project?: string) {
   const [available] = useState(isTauri);
   const [listing, setListing] = useState<Listing>({ profiles: [], skipped: 0 });
   const [selectedName, select] = useState<string | null>(null);
@@ -29,7 +30,7 @@ export function useProfiles() {
   useEffect(() => {
     if (!available) return;
     let cancelled = false;
-    invoke<Listing>("list_profiles")
+    invoke<Listing>("list_profiles", { project })
       .then((result) => {
         if (!cancelled) {
           setListing(result);
@@ -45,7 +46,7 @@ export function useProfiles() {
     return () => {
       cancelled = true;
     };
-  }, [available, refresh]);
+  }, [available, refresh, project]);
 
   function reload() {
     setLoading(true);
@@ -58,7 +59,7 @@ export function useProfiles() {
     try {
       const profile = await invoke<ProfileSummary>(
         `${action}_profile`,
-        action === "create" ? { name } : { name: source, newName: name },
+        action === "create" ? { name, project } : { name: source, newName: name, project },
       );
       setListing((current) => ({
         ...current,
@@ -115,27 +116,32 @@ export type EstimateState =
   | { status: "ready"; estimate: TokenEstimate }
   | { status: "failed" };
 
-export function useTokenEstimate(profile: ProfileSummary | null): EstimateState {
-  const [state, setState] = useState<{ key: string; value: EstimateState } | null>(null);
-  const name = profile?.name;
+export function useTokenEstimate(profile: ProfileSummary | null, project?: string): EstimateState {
   const key = profile
     ? [profile.name, profile.skills, profile.agents, profile.commands, profile.mcp, profile.instructions].join("|")
     : "";
+  return useEstimate(profile?.name ?? null, key, project);
+}
+
+/** Estimate of a profile known only by name, for example the active global profile. */
+export function useEstimate(name: string | null, key: string, project?: string): EstimateState {
+  const [state, setState] = useState<{ key: string; value: EstimateState } | null>(null);
+  const fullKey = `${project ?? ""}|${name ?? ""}|${key}`;
   useEffect(() => {
     if (!name) return;
     let cancelled = false;
-    invoke<TokenEstimate>("estimate_profile_tokens", { name })
+    invoke<TokenEstimate>("estimate_profile_tokens", { name, project })
       .then((estimate) => {
-        if (!cancelled) setState({ key, value: { status: "ready", estimate } });
+        if (!cancelled) setState({ key: fullKey, value: { status: "ready", estimate } });
       })
       .catch(() => {
-        if (!cancelled) setState({ key, value: { status: "failed" } });
+        if (!cancelled) setState({ key: fullKey, value: { status: "failed" } });
       });
     return () => {
       cancelled = true;
     };
-  }, [name, key]);
-  return state?.key === key ? state.value : { status: "loading" };
+  }, [name, fullKey, project]);
+  return state?.key === fullKey ? state.value : { status: "loading" };
 }
 
 /** Approximate count, always shown with the "≈" prefix. */

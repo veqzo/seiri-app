@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  FolderTree,
   Layers3,
   Library,
   LockKeyhole,
@@ -11,6 +12,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Profiles } from "@/components/profiles";
 import { useProfiles } from "@/lib/profiles";
+import { Projects } from "@/components/projects";
+import { useProjects } from "@/lib/projects";
 import { Library as LibraryPage } from "@/components/library";
 import { useLibrary } from "@/lib/library";
 import { Doctor } from "@/components/doctor";
@@ -34,7 +37,8 @@ export function App() {
   const [theme, setTheme] = useState<ThemePreference>(readTheme);
   const profiles = useProfiles();
   const library = useLibrary();
-  const [page, setPage] = useState<"profiles" | "library" | "doctor">(
+  const projects = useProjects();
+  const [page, setPage] = useState<"profiles" | "projects" | "library" | "doctor">(
     "profiles",
   );
   const [editing, setEditing] = useState(false);
@@ -124,6 +128,16 @@ export function App() {
             <span className="nav-count">{profiles.profiles.length}</span>
           </button>
           <button
+            className={`nav-item${page === "projects" ? " current" : ""}`}
+            disabled={editing}
+            onClick={() => setPage("projects")}
+            aria-current={page === "projects" ? "page" : undefined}
+          >
+            <FolderTree aria-hidden="true" />
+            <span>Projects</span>
+            <span className="nav-count">{projects.projects.length}</span>
+          </button>
+          <button
             className={`nav-item${page === "library" ? " current" : ""}`}
             disabled={editing}
             onClick={() => setPage("library")}
@@ -193,6 +207,14 @@ export function App() {
           <Button
             variant="ghost"
             disabled={editing}
+            aria-pressed={page === "projects"}
+            onClick={() => setPage("projects")}
+          >
+            Projects
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={editing}
             aria-pressed={page === "library"}
             onClick={() => setPage("library")}
           >
@@ -210,6 +232,12 @@ export function App() {
         {page === "profiles" ? (
           <Profiles
             model={profiles}
+            library={library}
+            onEditingChange={setEditing}
+          />
+        ) : page === "projects" ? (
+          <Projects
+            model={projects}
             library={library}
             onEditingChange={setEditing}
           />

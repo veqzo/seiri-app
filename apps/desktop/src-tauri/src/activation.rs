@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-pub struct ActivationState(Arc<Mutex<PlanCache>>);
+pub struct ActivationState(pub(crate) Arc<Mutex<PlanCache>>);
 #[derive(Serialize)]
 pub struct Preview {
     #[serde(flatten)]
@@ -20,7 +20,7 @@ pub struct Preview {
 pub struct Receipt {
     backup_id: String,
 }
-const CACHE_ERROR: &str = "Activation storage is unavailable. Restart Seiri.";
+pub(crate) const CACHE_ERROR: &str = "Activation storage is unavailable. Restart Seiri.";
 #[cfg(not(feature = "activation-smoke"))]
 pub(crate) fn home(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;

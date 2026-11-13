@@ -72,18 +72,7 @@ impl FileTransactions {
         claude_root: &Path,
         id: &str,
     ) -> Result<(), TransactionError> {
-        if !valid_project_id(id) {
-            return Err(TransactionError::Invalid);
-        }
-        // Detached scope: an empty path never opens, so no step can reach the project folder.
-        let transactions = Self {
-            project: Some(ProjectScope {
-                id: id.to_owned(),
-                path: PathBuf::new(),
-                identity: (0, 0),
-            }),
-            ..Self::open(seiri_root, claude_root)?
-        };
+        let transactions = Self::detached(seiri_root, claude_root, id)?;
         let _lock = transactions.lock()?;
         if let Some(pending) = transactions.pending()? {
             if pending.project.as_deref() != Some(id) {
@@ -102,6 +91,30 @@ impl FileTransactions {
         transactions
             .apply_locked(unique_id(), vec![change], false, |_| Ok(()))
             .map(|_| ())
+    }
+
+    /// The bytes of a project's `activation-state.json`, for display. Takes no lock.
+    pub(crate) fn project_state(
+        seiri_root: &Path,
+        claude_root: &Path,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, TransactionError> {
+        Self::detached(seiri_root, claude_root, id)?.read(&TargetFile::ActivationState)
+    }
+
+    /// Detached scope: an empty path never opens, so no step can reach the project folder.
+    fn detached(seiri_root: &Path, claude_root: &Path, id: &str) -> Result<Self, TransactionError> {
+        if !valid_project_id(id) {
+            return Err(TransactionError::Invalid);
+        }
+        Ok(Self {
+            project: Some(ProjectScope {
+                id: id.to_owned(),
+                path: PathBuf::new(),
+                identity: (0, 0),
+            }),
+            ..Self::open(seiri_root, claude_root)?
+        })
     }
 
     fn release_pending(&self, id: &str) -> Result<(), TransactionError> {

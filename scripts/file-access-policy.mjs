@@ -89,6 +89,20 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/activation_apply/project.rs",
+    {
+      reason: "FileTransactions::open and FileTransactions::read use safe_fs",
+      allow: [String.raw`::open\s*\(`, PATH_READ],
+    },
+  ],
+  [
+    "crates/core/src/file_transactions/project.rs",
+    {
+      reason: "Self::open opens roots through safe_fs; self.read delegates to safe_fs",
+      allow: [String.raw`::open\s*\(`, PATH_READ],
+    },
+  ],
+  [
     "crates/core/src/mcp.rs",
     {
       reason: "SecretReader::read reads the OS keyring, not a file",

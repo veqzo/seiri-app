@@ -120,7 +120,7 @@ test("first run imports the setup into one Standard profile", async ({ page }) =
   const log = await calls(page);
   const writes = log
     .map((call) => call.command)
-    .filter((command) => !["list_profiles", "list_library", "detect_setup", "estimate_profile_tokens", "load_profile_references"].includes(command));
+    .filter((command) => !["list_profiles", "list_library", "list_projects", "detect_setup", "estimate_profile_tokens", "load_profile_references"].includes(command));
   expect(writes).toEqual([
     "import_claude_library",
     "import_claude_mcp",

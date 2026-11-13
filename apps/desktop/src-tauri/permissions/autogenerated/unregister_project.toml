@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-unregister-project"
+description = "Enables the unregister_project command without any pre-configured scope."
+commands.allow = ["unregister_project"]
+
+[[permission]]
+identifier = "deny-unregister-project"
+description = "Denies the unregister_project command without any pre-configured scope."
+commands.deny = ["unregister_project"]

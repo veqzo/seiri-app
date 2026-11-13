@@ -33,11 +33,13 @@ function selected(references: References, kind: LibraryKind): string[] {
 
 export function ProfileEditor({
   name,
+  project,
   library,
   onClose,
   onSaved,
 }: {
   name: string;
+  project?: string;
   library: LibraryModel;
   onClose: () => void;
   onSaved: (summary: ProfileSummary) => void;
@@ -50,7 +52,7 @@ export function ProfileEditor({
   const [query, setQuery] = useState("");
   useEffect(() => {
     let cancelled = false;
-    invoke<References>("load_profile_references", { name })
+    invoke<References>("load_profile_references", { name, project })
       .then((references) => {
         if (!cancelled) {
           const current = { ...references, mcp: references.mcp ?? [] };
@@ -64,7 +66,7 @@ export function ProfileEditor({
     return () => {
       cancelled = true;
     };
-  }, [name, retry]);
+  }, [name, project, retry]);
   const changed =
     !!original && !!draft && JSON.stringify(original) !== JSON.stringify(draft);
   function toggle(kind: LibraryKind, value: string) {
@@ -100,6 +102,7 @@ export function ProfileEditor({
     try {
       const summary = await invoke<ProfileSummary>("save_profile_references", {
         name,
+        project,
         expected: original,
         references: draft,
       });

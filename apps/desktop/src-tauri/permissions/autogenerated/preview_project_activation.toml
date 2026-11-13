@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-project-activation"
+description = "Enables the preview_project_activation command without any pre-configured scope."
+commands.allow = ["preview_project_activation"]
+
+[[permission]]
+identifier = "deny-preview-project-activation"
+description = "Denies the preview_project_activation command without any pre-configured scope."
+commands.deny = ["preview_project_activation"]

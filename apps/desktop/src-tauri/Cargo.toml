@@ -10,6 +10,7 @@ tauri-build.workspace = true
 
 [dependencies]
 tauri.workspace = true
+tauri-plugin-dialog = "2"
 seiri-core = { path = "../../../crates/core", version = "=0.1.0" }
 serde = { version = "1", features = ["derive"] }
 

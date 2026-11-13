@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { storageError } from "@/lib/profiles";
+import type { ProjectScope } from "@/components/profiles";
+import { ReleaseDialog } from "@/components/release-dialog";
 
 interface Preview {
   profile: string;
@@ -24,6 +26,7 @@ interface Preview {
     changes: { target: string; action: "create" | "replace" | "restore" | "remove" }[];
     settings: SettingRow[];
     mcp: McpRow[];
+    shadowing?: string[];
     managedFiles: number;
     runningSessions: number;
     sessionsUnverified: boolean;
@@ -61,6 +64,8 @@ function settingChange(row: SettingRow) {
 type Operation = "apply" | "undo" | "recover" | "release";
 const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation", release: "Release MCP ownership" };
 const commands = { apply: "apply_profile_activation", undo: "undo_profile_activation", recover: "recover_profile_activation", release: "release_mcp_ownership" } satisfies Record<Operation, string>;
+// Recovery and MCP release use the global commands: the core routes recovery to the pending scope.
+const projectCommands = { ...commands, apply: "apply_project_activation", undo: "undo_project_activation" } satisfies Record<Operation, string>;
 const successMessages = {
   apply: "File profile activated. A local backup was saved.",
   undo: "Activation undone. Previous files and active profile restored.",
@@ -84,7 +89,7 @@ function comparisonKey(preview: Preview) {
   return JSON.stringify({ ...preview, activation: preview.activation ? { ...preview.activation, token: null } : undefined });
 }
 
-export function ActivationPreview({ name, onClose }: { name: string; onClose: () => void }) {
+export function ActivationPreview({ name, project, onClose }: { name: string; project?: ProjectScope; onClose: () => void }) {
   const [request, setRequest] = useState(0);
   const [result, setResult] = useState<Preview | null>(null);
   const [error, setError] = useState("");
@@ -95,6 +100,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
   const [acknowledged, setAcknowledged] = useState(false);
   const [actionFeedback, setActionFeedback] = useState("");
   const [actionError, setActionError] = useState("");
+  const [releasing, setReleasing] = useState(false);
   const actionButton = useRef<HTMLButtonElement | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const previous = useRef<Preview | null>(null);
@@ -115,7 +121,9 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      invoke<Preview>("preview_profile_activation", { name }),
+      project
+        ? invoke<Preview>("preview_project_activation", { project: project.id, name })
+        : invoke<Preview>("preview_profile_activation", { name }),
       new Promise<void>((resolve) => setTimeout(resolve, request > 0 ? 350 : 0)),
     ])
       .then(([result]) => {
@@ -136,7 +144,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
         }
       });
     return () => { cancelled = true; };
-  }, [name, request]);
+  }, [name, project, request]);
 
   function refresh() {
     setLoading(true);
@@ -167,7 +175,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
         : action === "undo"
           ? { transactionId: activation.undoTransaction, acknowledged: true }
           : { acknowledged: true };
-      await invoke(commands[action], args);
+      await invoke((project ? projectCommands : commands)[action], project && action !== "recover" && action !== "release" ? { ...args, project: project.id } : args);
       setActionFeedback(successMessages[action]);
       setConfirmation(null);
       setResult(null);
@@ -195,7 +203,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
       <div className="profile-detail-heading">
         <div>
           <h2>Activation preview</h2>
-          <p className="activation-profile" title={name}>{name} · Claude Code</p>
+          <p className="activation-profile" title={name}>{name} · Claude Code{project ? ` · ${project.name}` : ""}</p>
         </div>
         <div className="profile-actions">
           <Button variant="outline" disabled={busy} onClick={refresh}>
@@ -205,7 +213,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
           <Button ref={closeButton} variant="outline" disabled={!!operation} onClick={onClose}>Close preview</Button>
         </div>
       </div>
-      <p className="profile-notice">Compare selected files with your global Claude Code setup. This preview changes no files.</p>
+      <p className="profile-notice">{project ? `Compare selected files with the Claude Code files in ${project.name}.` : "Compare selected files with your global Claude Code setup."} This preview changes no files.</p>
       <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? `${result.rows.length} selected ${result.rows.length === 1 ? "item" : "items"} reviewed.` : "")}</p>
       {actionFeedback && <p role="status" className="activation-success">{actionFeedback}</p>}
       {actionError && <div role="alert" className="profile-error"><p>{actionError}</p><Button variant="outline" disabled={busy} onClick={refresh}>Refresh to retry</Button></div>}
@@ -225,6 +233,11 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
           <h3>Claude Code files</h3>
           <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new Claude Code sessions.</p>
           {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
+          {(activation.shadowing?.length ?? 0) > 0 && <>
+            <h4>Shadowing</h4>
+            <ul className="activation-blockers" aria-label="Shadowing warnings">{activation.shadowing?.map((warning) => <li key={warning}><TriangleAlert aria-hidden="true" className="inline size-4 align-text-bottom" /> {warning}</li>)}</ul>
+            <p className="profile-notice">Claude Code ranks these items by scope. Warnings do not block the activation.</p>
+          </>}
           {canApply && <>
             <h4>Planned file changes</h4>
             {activation.changes.length > 0 ? <ul className="activation-file-changes" aria-label="Planned file changes">{activation.changes.map((change) => <li key={change.target}><span className="activation-target">{change.target}</span><span>{({ create: "Create", replace: "Replace", restore: "Restore original", remove: "Remove managed file" })[change.action]}</span></li>)}</ul> : <p className="profile-notice">Files already match. Activation records this selection and its original baseline for later switches.</p>}
@@ -232,7 +245,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
             {activation.settings.length > 0 && <>
               <h4>Claude settings</h4>
               <ul className="activation-file-changes" aria-label="Planned settings changes">{activation.settings.map((row) => <li key={row.key}><span className="activation-target">{row.key}</span><span>{settingChange(row)}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
-              <p className="profile-notice">Only these keys in ~/.claude/settings.json change. Other settings remain untouched and are not shown.</p>
+              <p className="profile-notice">Only these keys in {project ? ".claude/settings.local.json of the project" : "~/.claude/settings.json"} change. Other settings remain untouched and are not shown.</p>
             </>}
             {activation.mcp.length > 0 && <>
               <h4>MCP servers</h4>
@@ -244,6 +257,7 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
             {canApply && <Button disabled={busy || !!error} onClick={(event) => confirm("apply", event.currentTarget)}>Activate file profile</Button>}
             {activation.undoTransaction && !activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("undo", event.currentTarget)}>Undo activation</Button>}
             {activation.recoveryRequired && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("recover", event.currentTarget)}>Recover activation</Button>}
+            {project && (activation.recoveryRequired || activation.undoTransaction) && <Button variant="outline" disabled={busy || !!error} onClick={() => setReleasing(true)}>Release project</Button>}
             {activation.mcpRelease && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("release", event.currentTarget)}>Release MCP ownership</Button>}
           </div>
           <p className="profile-notice" role={activation.runningSessions > 0 || activation.sessionsUnverified ? "alert" : undefined}>
@@ -255,6 +269,13 @@ export function ActivationPreview({ name, onClose }: { name: string; onClose: ()
           </p>
         </section> : <p className="profile-notice">Unselected files are outside this comparison. Session status appears once a profile can be activated.</p>}
       </>}
+      {project && <ReleaseDialog project={project} open={releasing} onClose={() => setReleasing(false)} onReleased={() => {
+        setReleasing(false);
+        setActionFeedback("Project released. Seiri no longer manages its files.");
+        setResult(null);
+        previous.current = null;
+        refresh();
+      }} />}
       <dialog ref={dialog} className="activation-dialog" aria-labelledby="activation-confirm-title" aria-describedby="activation-confirm-description" onCancel={(event) => {
         event.preventDefault();
         if (!operation) { setConfirmation(null); setAcknowledged(false); }

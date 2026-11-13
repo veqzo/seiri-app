@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { CircleX, Layers3, Plus, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/profile-editor";
@@ -65,6 +65,8 @@ export function Profiles({
   project,
   onEditingChange,
   initialPreview,
+  initialCreate,
+  onInitialConsumed,
 }: {
   model: ProfilesModel;
   project?: ProjectScope;
@@ -72,7 +74,12 @@ export function Profiles({
   onEditingChange: (editing: boolean) => void;
   /** Profile whose activation preview opens at mount, for a tray request. */
   initialPreview?: string;
+  /** Opens the new-profile form at mount, for the command palette. */
+  initialCreate?: boolean;
+  /** Called once after mount, so the caller can drop a one-shot initial request. */
+  onInitialConsumed?: () => void;
 }) {
+  useEffect(() => onInitialConsumed?.(), []); // eslint-disable-line react-hooks/exhaustive-deps -- once per mount
   const [editingName, setEditingName] = useState<string | null>(null);
   const [previewName, setPreviewName] = useState<string | null>(initialPreview ?? null);
   const previewButton = useRef<HTMLButtonElement>(null);
@@ -80,7 +87,7 @@ export function Profiles({
   const [form, setForm] = useState<{
     action: ProfileAction;
     source?: string;
-  } | null>(null);
+  } | null>(initialCreate ? { action: "create" } : null);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");

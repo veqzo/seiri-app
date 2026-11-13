@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   FolderTree,
@@ -15,8 +15,10 @@ import { useProfiles } from "@/lib/profiles";
 import { Projects } from "@/components/projects";
 import { useProjects } from "@/lib/projects";
 import { Library as LibraryPage } from "@/components/library";
-import { useLibrary } from "@/lib/library";
+import { itemKey, useLibrary } from "@/lib/library";
 import { useTrayNavigation } from "@/lib/tray";
+import { CommandPalette } from "@/components/command-palette";
+import { isMac, type PaletteAction, type PaletteSource, type PaletteTarget } from "@/lib/command-palette";
 import { Doctor } from "@/components/doctor";
 import { FirstRun } from "@/components/first-run";
 import { standardProfile, useSetupDetection } from "@/lib/first-run";
@@ -43,8 +45,13 @@ export function App() {
     "profiles",
   );
   const [editing, setEditing] = useState(false);
-  // A tray request remounts Profiles with that profile's preview open.
-  const [trayPreview, setTrayPreview] = useState<{ id: number; name: string } | null>(null);
+  // A tray or palette request remounts Profiles with a preview or the new-profile form open.
+  // Both are one-shot: the key remounts the page, the request is cleared once the page has read it.
+  const [profilesKey, setProfilesKey] = useState(0);
+  const [entry, setEntry] = useState<{ preview?: string; create?: boolean } | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [libraryKey, setLibraryKey] = useState(0);
+  const [libraryTarget, setLibraryTarget] = useState<string | null>(null);
   // The tray only navigates. A running edit, preview or write is never interrupted.
   useTrayNavigation((target) => {
     if (editing) return;
@@ -54,7 +61,8 @@ export function App() {
       profiles.select(target.name);
       setPage("profiles");
       setEditing(true);
-      setTrayPreview((current) => ({ id: (current?.id ?? 0) + 1, name: target.name }));
+      setEntry({ preview: target.name });
+      setProfilesKey((value) => value + 1);
     }
   });
   // Decided once per start (docs/p1-first-run.md, "Trigger").
@@ -73,6 +81,51 @@ export function App() {
   const detection = useSetupDetection(firstRun === "detect");
   if (firstRun === "detect" && detection.status !== "loading")
     setFirstRun(detection.status === "ready" ? "show" : "done");
+
+  const canOpenPalette = firstRun === "done" && !editing;
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const modifier = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!modifier || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k") return;
+      event.preventDefault();
+      // Never interrupt an edit, a preview or another open dialog.
+      if (canOpenPalette && !document.querySelector("dialog[open]")) setPaletteOpen(true);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canOpenPalette]);
+
+  const paletteActions = useMemo(() => {
+    const actions: PaletteAction[] = ["doctor"];
+    if (profiles.available && !profiles.loadError && !profiles.loading) actions.push("new-profile");
+    if (library.available) actions.push("rescan-library");
+    return actions;
+  }, [profiles.available, profiles.loadError, profiles.loading, library.available]);
+  const paletteSource = useMemo<PaletteSource>(
+    () => ({ actions: paletteActions, profiles: profiles.profiles, library: library.items }),
+    [paletteActions, profiles.profiles, library.items],
+  );
+  function selectPaletteTarget(target: PaletteTarget) {
+    setPaletteOpen(false);
+    if (target.kind === "profile") {
+      profiles.select(target.name);
+      setPage("profiles");
+    } else if (target.kind === "library") {
+      setLibraryTarget(itemKey({ kind: target.itemKind, name: target.name }));
+      setLibraryKey((value) => value + 1);
+      setPage("library");
+    } else if (target.action === "doctor") {
+      setPage("doctor");
+    } else if (target.action === "rescan-library") {
+      library.reload();
+      setPage("library");
+    } else {
+      setPage("profiles");
+      setEditing(true);
+      setEntry({ create: true });
+      setProfilesKey((value) => value + 1);
+    }
+  }
 
   useEffect(() => {
     applyTheme(theme);
@@ -249,8 +302,10 @@ export function App() {
             model={profiles}
             library={library}
             onEditingChange={setEditing}
-            key={trayPreview?.id ?? 0}
-            initialPreview={trayPreview?.name}
+            key={profilesKey}
+            initialPreview={entry?.preview}
+            initialCreate={entry?.create}
+            onInitialConsumed={() => setEntry(null)}
           />
         ) : page === "projects" ? (
           <Projects
@@ -259,7 +314,12 @@ export function App() {
             onEditingChange={setEditing}
           />
         ) : page === "library" ? (
-          <LibraryPage model={library} />
+          <LibraryPage
+            model={library}
+            key={libraryKey}
+            initialSelected={libraryTarget ?? undefined}
+            onInitialConsumed={() => setLibraryTarget(null)}
+          />
         ) : (
           <Doctor />
         )}
@@ -282,6 +342,12 @@ export function App() {
           </div>
         </footer>
       </main>
+      <CommandPalette
+        open={paletteOpen}
+        source={paletteSource}
+        onClose={() => setPaletteOpen(false)}
+        onSelect={selectPaletteTarget}
+      />
     </div>
   );
 }

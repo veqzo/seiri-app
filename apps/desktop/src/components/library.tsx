@@ -10,10 +10,21 @@ import {
 } from "@/lib/library";
 import { storageError } from "@/lib/profiles";
 
-export function Library({ model }: { model: LibraryModel }) {
+export function Library({
+  model,
+  initialSelected,
+  onInitialConsumed,
+}: {
+  model: LibraryModel;
+  /** Item key (`kind:name`) selected at mount, for the command palette. */
+  initialSelected?: string;
+  /** Called once after mount, so the caller can drop a one-shot initial request. */
+  onInitialConsumed?: () => void;
+}) {
+  useEffect(() => onInitialConsumed?.(), []); // eslint-disable-line react-hooks/exhaustive-deps -- once per mount
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<LibraryKind | "all">("all");
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialSelected ?? "");
   const [preview, setPreview] = useState<{
     key: string;
     text?: string;

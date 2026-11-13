@@ -15,7 +15,7 @@
     "build": "npm run build --workspace @seiri/desktop",
     "build:desktop": "npm run build:desktop --workspace @seiri/desktop",
     "lint": "npm run lint --workspace @seiri/desktop",
-    "test": "node --test scripts/*.test.mjs",
+    "test": "node --experimental-strip-types --test scripts/*.test.mjs",
     "test:e2e": "playwright test",
     "tokens": "node scripts/build-tokens.mjs",
     "tokens:check": "node scripts/build-tokens.mjs --check",

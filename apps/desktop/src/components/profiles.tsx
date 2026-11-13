@@ -374,7 +374,6 @@ export function Profiles({
                           claude: "Claude Code",
                           codex: "Codex",
                           antigravity: "Antigravity",
-                          gemini: "Gemini CLI",
                         })[target] ?? target,
                     )
                     .join(", ")}

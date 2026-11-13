@@ -59,11 +59,23 @@ fn parses_minimal_profile_and_defaults_optional_references() {
 }
 
 #[test]
+fn rejects_the_dropped_gemini_target() {
+    let source = "name = 'backend'
+scope = 'global'
+targets = ['claude', 'gemini']
+";
+    assert!(matches!(
+        ProfileDocument::parse(source),
+        Err(ProfileError::InvalidField(ProfileField::Targets))
+    ));
+}
+
+#[test]
 fn parses_full_profile_with_foreign_settings_and_all_declared_agent_ids() {
-    let source = "name = 'backend-kotlin'\nscope = 'project'\ntargets = ['claude', 'codex', 'antigravity', 'gemini']\nskills = ['ktor-api', 'gradle-kts']\nagents = ['reviewer']\ncommands = ['deploy']\nmcp = ['docker']\ninstructions = 'kotlin-standard'\n[settings.claude]\nmodel = 'sonnet'\nunknown_setting = { keep = true, nested = [1, 2] }\n[mcp_tools]\ndocker = ['list_containers', 'logs']\n";
+    let source = "name = 'backend-kotlin'\nscope = 'project'\ntargets = ['claude', 'codex', 'antigravity']\nskills = ['ktor-api', 'gradle-kts']\nagents = ['reviewer']\ncommands = ['deploy']\nmcp = ['docker']\ninstructions = 'kotlin-standard'\n[settings.claude]\nmodel = 'sonnet'\nunknown_setting = { keep = true, nested = [1, 2] }\n[mcp_tools]\ndocker = ['list_containers', 'logs']\n";
     let document = ProfileDocument::parse(source).unwrap();
     assert_eq!(document.summary().scope, Scope::Project);
-    assert_eq!(document.summary().targets.len(), 4);
+    assert_eq!(document.summary().targets.len(), 3);
     assert_eq!(document.summary().skills, ["ktor-api", "gradle-kts"]);
     assert_eq!(document.summary().agents, ["reviewer"]);
     assert_eq!(document.summary().commands, ["deploy"]);

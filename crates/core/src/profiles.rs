@@ -25,7 +25,6 @@ pub enum AgentId {
     Claude,
     Codex,
     Antigravity,
-    Gemini,
 }
 
 impl AgentId {
@@ -34,7 +33,6 @@ impl AgentId {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
-            Self::Gemini => "gemini",
         }
     }
 
@@ -43,7 +41,6 @@ impl AgentId {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "antigravity" => Some(Self::Antigravity),
-            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }

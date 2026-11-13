@@ -188,6 +188,7 @@ struct Manifest {
     id: String,
     entries: Vec<Entry>,
     /// Version 6: the registered project whose files the record changes (ADR 0027).
+    /// Version 7 also admits `mcpConfig` (its project member).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<String>,
 }
@@ -294,7 +295,11 @@ impl FileTransactions {
             .transpose()?;
         let project = self.project.as_ref().map(|scope| scope.id.clone());
         let manifest = Manifest {
-            version: if project.is_some() { 6 } else { 5 },
+            version: match (&project, key.is_some()) {
+                (None, _) => 5,
+                (Some(_), false) => 6,
+                (Some(_), true) => 7,
+            },
             project: project.clone(),
             id: id.clone(),
             entries: changes
@@ -429,6 +434,8 @@ impl FileTransactions {
             id: pending.id,
             files: changes.len(),
         };
+        self.check_scope(&changes)
+            .map_err(|_| TransactionError::RecoveryRequired)?;
         let completed = marker(&record, "completed")?;
         let rolled_back = marker(&record, "rolled-back")?;
         if completed && rolled_back {
@@ -748,8 +755,8 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1..=6)
-            || (manifest.version == 6) != manifest.project.is_some()
+        if !matches!(manifest.version, 1..=7)
+            || (manifest.version >= 6) != manifest.project.is_some()
             || manifest.project.as_deref() != self.project_id()
             || manifest.id != id
             || manifest.entries.is_empty()
@@ -764,11 +771,8 @@ impl FileTransactions {
                 || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
                 || (manifest.version < 4 && entry.target == TargetFile::Settings)
                 || (manifest.version < 5 && entry.target == TargetFile::McpConfig)
-                || (manifest.version == 6
-                    && matches!(
-                        entry.target,
-                        TargetFile::SkillLink { .. } | TargetFile::McpConfig
-                    ))
+                || (manifest.version >= 6 && matches!(entry.target, TargetFile::SkillLink { .. }))
+                || (manifest.version == 6 && entry.target == TargetFile::McpConfig)
             {
                 return Err(TransactionError::Invalid);
             }

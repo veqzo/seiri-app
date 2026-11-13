@@ -5,7 +5,7 @@ use crate::{
     backup_crypto::Vault,
     file_transactions::{FileChange, FileTransactions, TargetFile, TransactionError},
     mcp::McpLibrary,
-    mcp_overlay::{self, Baseline, Bytes, Owned},
+    mcp_overlay::{self, Baseline, Bytes, Owned, Scope, ScopeError},
     profile_store::validate_name,
 };
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,14 @@ pub(super) fn resolve(
         .collect()
 }
 
+/// A project scope with MCP servers (wanted or owned) needs a supported system.
+pub(super) fn check_os(scope: Scope<'_>, os: &str) -> Result<(), ActivationError> {
+    if scope != Scope::Global && !mcp_overlay::project_os_supported(os) {
+        return Err(ActivationError::ProjectMcpOs);
+    }
+    Ok(())
+}
+
 /// Adds the `mcpConfig` change when the profile or the old state has servers. The change
 /// joins also without new bytes, so every location points to an existing side.
 #[allow(clippy::too_many_arguments)]
@@ -86,6 +94,7 @@ pub(super) fn plan(
     vault: &dyn Vault,
     seiri: &Path,
     names: &[String],
+    scope: Scope<'_>,
     owned: Option<McpOwnership>,
     archives: &mut Archives<'_>,
     id: &str,
@@ -98,6 +107,7 @@ pub(super) fn plan(
             resolved: BTreeMap::new(),
         });
     }
+    check_os(scope, std::env::consts::OS)?;
     let resolved = resolve(seiri, names, vault)?;
     let current =
         Zeroizing::new(
@@ -110,6 +120,13 @@ pub(super) fn plan(
                 })?,
         );
     charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
+    if scope != Scope::Global {
+        mcp_overlay::check_project(current.as_deref(), scope).map_err(|error| match error {
+            ScopeError::File => ActivationError::McpFile,
+            ScopeError::Missing => ActivationError::ProjectMcpMember,
+            ScopeError::Ambiguous => ActivationError::ProjectMcpAmbiguous,
+        })?;
+    }
     let index = changes.len();
     let (servers, created) = match owned {
         Some(owned) => (owned.servers, Some((owned.created_file, owned.created_key))),
@@ -119,11 +136,18 @@ pub(super) fn plan(
     let mut sides: BTreeMap<(String, usize, bool), Bytes> = BTreeMap::new();
     let mut values = Vec::with_capacity(servers.len());
     for server in &servers {
-        let written = value(archives, &mut sides, &server.written, false, &server.name)?;
+        let written = value(
+            archives,
+            &mut sides,
+            scope,
+            &server.written,
+            false,
+            &server.name,
+        )?;
         let baseline = server
             .baseline
             .as_ref()
-            .map(|location| value(archives, &mut sides, location, true, &server.name))
+            .map(|location| value(archives, &mut sides, scope, location, true, &server.name))
             .transpose()?;
         values.push((written, baseline));
     }
@@ -136,7 +160,7 @@ pub(super) fn plan(
             baseline: baseline.as_deref().map(|baseline| &baseline[..]),
         })
         .collect();
-    let mut outcome = mcp_overlay::plan(current.as_deref(), &resolved, &owned, created)
+    let mut outcome = mcp_overlay::plan(current.as_deref(), scope, &resolved, &owned, created)
         .map_err(|_| ActivationError::McpFile)?;
     let old: BTreeMap<&str, &OwnedServer> = servers
         .iter()
@@ -174,7 +198,12 @@ pub(super) fn plan(
         .map(|mut bytes| std::mem::take(&mut *bytes));
     if replacement != *current {
         view.changes.push(ChangeSummary {
-            target: "~/.claude.json · mcpServers".into(),
+            target: if scope == Scope::Global {
+                "~/.claude.json · mcpServers"
+            } else {
+                "~/.claude.json · project mcpServers"
+            }
+            .into(),
             action: match (current.as_ref(), &replacement) {
                 (None, _) => "create",
                 (_, None) => "remove",
@@ -203,6 +232,7 @@ pub(super) fn plan(
 fn value(
     archives: &mut Archives<'_>,
     sides: &mut BTreeMap<(String, usize, bool), Bytes>,
+    scope: Scope<'_>,
     location: &Location,
     before: bool,
     name: &str,
@@ -220,8 +250,31 @@ fn value(
         sides.insert(key.clone(), Zeroizing::new(std::mem::take(&mut side)));
     }
     let side = sides.get(&key).ok_or(ActivationError::Unavailable)?;
-    let member = mcp_overlay::member(side, name)
+    let member = mcp_overlay::member(side, scope, name)
         .map_err(|_| ActivationError::Unavailable)?
         .ok_or(ActivationError::Unavailable)?;
     Ok(Zeroizing::new(member.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_os, Scope};
+    use crate::activation_apply::ActivationError;
+
+    #[test]
+    fn only_windows_writes_project_servers() {
+        let project = Scope::Project {
+            key: "C:/x",
+            fold: true,
+        };
+        assert_eq!(check_os(project, "windows"), Ok(()));
+        for os in ["macos", "linux", "freebsd", ""] {
+            assert_eq!(
+                check_os(project, os),
+                Err(ActivationError::ProjectMcpOs),
+                "{os}"
+            );
+            assert_eq!(check_os(Scope::Global, os), Ok(()), "{os}");
+        }
+    }
 }

@@ -24,7 +24,10 @@ use std::{
 mod mcp;
 mod project;
 mod release;
-pub use project::{active_profile, pending_scope, prepare_project, release_project, undo_project};
+pub use project::{
+    active_profile, pending_scope, prepare_project, prepare_project_with_vault, release_project,
+    undo_project, undo_project_with_vault,
+};
 pub use release::{release_mcp, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;
@@ -61,7 +64,9 @@ pub enum ActivationError {
     Keyring,
     ProjectUnavailable,
     ProjectItem,
-    ProjectMcp,
+    ProjectMcpOs,
+    ProjectMcpMember,
+    ProjectMcpAmbiguous,
     Secret,
 }
 impl std::fmt::Display for ActivationError {
@@ -81,7 +86,9 @@ impl std::fmt::Display for ActivationError {
             Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again. If the backup key is lost, release MCP ownership.",
             Self::ProjectUnavailable => "The project folder is not registered, was moved, or is no longer a plain folder. Relink the project, then refresh the preview.",
             Self::ProjectItem => "A selected skill, subagent or command already exists in the project, and Seiri does not own it. Seiri never takes over project files. Remove the item from the profile or rename it in the library.",
-            Self::ProjectMcp => "Project profiles cannot activate MCP servers yet. Remove the MCP servers from the project profile before retrying.",
+            Self::ProjectMcpOs => "Project MCP servers are supported on Windows only for now. Remove the MCP servers from the project profile before retrying.",
+            Self::ProjectMcpMember => "Claude Code has no entry for this project in ~/.claude.json. Open the project once in Claude Code, then refresh the preview.",
+            Self::ProjectMcpAmbiguous => "More than one project entry in ~/.claude.json matches this project folder. Remove the duplicates in Claude Code, then refresh the preview.",
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
         })
     }
@@ -369,6 +376,7 @@ pub fn prepare_with_vault(
             vault.as_ref(),
             seiri,
             &document.summary().mcp,
+            crate::mcp_overlay::Scope::Global,
             owned_mcp,
             &mut archives,
             &id,
@@ -524,9 +532,9 @@ pub fn recover_with_vault(
     vault: Arc<dyn Vault>,
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
-    let transactions = FileTransactions::open_with_keys(seiri, claude, vault)?;
+    let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
     if let Some(id) = transactions.pending_project()? {
-        return project::recover(seiri, claude, &id);
+        return project::recover(seiri, claude, &id, vault);
     }
     transactions.recover().map(|_| ()).map_err(Into::into)
 }

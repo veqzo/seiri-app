@@ -250,7 +250,7 @@ export function ActivationPreview({ name, project, onClose }: { name: string; pr
             {activation.mcp.length > 0 && <>
               <h4>MCP servers</h4>
               <ul className="activation-file-changes" aria-label="Planned MCP changes">{activation.mcp.map((row) => <li key={row.name}><span className="activation-target">{row.name}</span><span>{mcpActions[row.action]}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
-              <p className="profile-notice">Only these entries in ~/.claude.json · mcpServers change. Values are not shown. Other entries and keys remain untouched.</p>
+              <p className="profile-notice">Only these entries in {project ? "~/.claude.json · projects.<project> · mcpServers" : "~/.claude.json · mcpServers"} change. Values are not shown. Other entries and keys remain untouched.</p>
             </>}
           </>}
           <div className="profile-actions activation-controls">

@@ -1,6 +1,7 @@
-//! Per-server splice of `mcpServers` in `~/.claude.json` ([ADR 0026]). Pure
-//! functions over zeroized buffers. Values never enter `serde_json::Value`, and
-//! every byte outside the changed members stays the same.
+//! Per-server splice of `mcpServers` in `~/.claude.json` ([ADR 0026]), at the top level
+//! or inside an existing `projects.<key>` member ([ADR 0027]). Pure functions over
+//! zeroized buffers. Values never enter `serde_json::Value`, and every byte outside the
+//! changed members stays the same.
 use crate::settings_overlay::{end_string, end_value, skip_space};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,21 +26,133 @@ struct Object {
     close: usize,
     members: Vec<Member>,
 }
+/// Where the `mcpServers` object lives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Scope<'a> {
+    /// The top-level `mcpServers` member.
+    Global,
+    /// `mcpServers` inside the one `projects` member whose decoded key matches `key`.
+    Project { key: &'a str, fold: bool },
+}
+impl<'a> Scope<'a> {
+    /// A project scope with the key matching of this OS.
+    pub(crate) fn project(key: &'a str) -> Self {
+        Self::Project {
+            key,
+            fold: cfg!(any(windows, target_os = "macos")),
+        }
+    }
+}
+
+/// Why a scope cannot be edited. Never carries file content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScopeError {
+    File,
+    /// No file, no `projects` member or no member for the project key.
+    Missing,
+    Ambiguous,
+}
+impl From<ScopeError> for FileError {
+    fn from(_: ScopeError) -> Self {
+        FileError
+    }
+}
+
 struct Layout {
+    /// The object that holds `mcpServers`: the file object or the project member.
     top: Object,
+    /// Start of the member that holds `top`; `None` for the file object.
+    holder: Option<usize>,
     /// Index of the `mcpServers` member in `top` and its object.
     servers: Option<(usize, Object)>,
 }
 
-fn scan(bytes: &[u8]) -> Result<Layout, FileError> {
-    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map_err(|_| FileError)?;
+fn scan(bytes: &[u8], scope: Scope<'_>) -> Result<Layout, FileError> {
+    Ok(locate(bytes, scope)?)
+}
+
+/// Finds the object that holds `mcpServers`. A duplicate key at any level that it walks
+/// (file, `projects`, project member, `mcpServers`) is an error.
+fn locate(bytes: &[u8], scope: Scope<'_>) -> Result<Layout, ScopeError> {
+    let file_error = |_: FileError| ScopeError::File;
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map_err(|_| ScopeError::File)?;
     let open = skip_space(bytes, 0);
-    let top = object(bytes, open)?;
+    let file = object(bytes, open).map_err(file_error)?;
+    let (top, holder) = match scope {
+        Scope::Global => (file, None),
+        Scope::Project { key, fold } => {
+            let projects = file
+                .members
+                .iter()
+                .find(|member| member.key == "projects")
+                .ok_or(ScopeError::Missing)?;
+            let all = object(bytes, projects.value.start).map_err(file_error)?;
+            let mut hits = all
+                .members
+                .iter()
+                .filter(|member| key_matches(&member.key, key, fold));
+            let found = hits.next().ok_or(ScopeError::Missing)?;
+            if hits.next().is_some() {
+                return Err(ScopeError::Ambiguous);
+            }
+            let top = object(bytes, found.value.start).map_err(file_error)?;
+            (top, Some(found.start))
+        }
+    };
     let servers = match top.members.iter().position(|member| member.key == KEY) {
-        Some(index) => Some((index, object(bytes, top.members[index].value.start)?)),
+        Some(index) => Some((
+            index,
+            object(bytes, top.members[index].value.start).map_err(file_error)?,
+        )),
         None => None,
     };
-    Ok(Layout { top, servers })
+    Ok(Layout {
+        top,
+        holder,
+        servers,
+    })
+}
+
+/// Claude Code's `projects.<key>` form is verified on Windows only ([ADR 0027]); `os` is
+/// a `std::env::consts::OS` value. Every project `mcpConfig` step checks it.
+pub(crate) fn project_os_supported(os: &str) -> bool {
+    os == "windows"
+}
+
+/// A decoded `projects` key equals the canonical key; `fold` ignores ASCII case only,
+/// because other characters may be distinct folders (U+212A is not `k` on NTFS).
+pub(crate) fn key_matches(decoded: &str, canonical: &str, fold: bool) -> bool {
+    if fold {
+        decoded.eq_ignore_ascii_case(canonical)
+    } else {
+        decoded == canonical
+    }
+}
+
+/// The `projects` key of a canonical project path in Claude Code's form. A Windows
+/// drive path gets `/` separators and an upper-case drive letter, with no trailing separator.
+pub(crate) fn claude_key(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let mut key = if drive {
+        let mut key = path.replace('\\', "/");
+        key[..1].make_ascii_uppercase();
+        key
+    } else {
+        path.to_owned()
+    };
+    while key.len() > if drive { 3 } else { 1 } && key.ends_with('/') {
+        key.pop();
+    }
+    key
+}
+
+/// Checks that the project member of `bytes` can be edited. `None` is a missing file.
+pub(crate) fn check_project(bytes: Option<&[u8]>, scope: Scope<'_>) -> Result<(), ScopeError> {
+    locate(bytes.ok_or(ScopeError::Missing)?, scope).map(|_| ())
 }
 
 /// Member spans of the object at `open`. Rejects duplicate keys.
@@ -89,13 +202,17 @@ fn object(bytes: &[u8], open: usize) -> Result<Object, FileError> {
 }
 
 /// Checks that `bytes` is an editable `~/.claude.json`.
-pub(crate) fn validate(bytes: &[u8]) -> Result<(), FileError> {
-    scan(bytes).map(|_| ())
+pub(crate) fn validate(bytes: &[u8], scope: Scope<'_>) -> Result<(), FileError> {
+    scan(bytes, scope).map(|_| ())
 }
 
 /// The raw value of server `name`, if present.
-pub(crate) fn member<'a>(bytes: &'a [u8], name: &str) -> Result<Option<&'a [u8]>, FileError> {
-    let layout = scan(bytes)?;
+pub(crate) fn member<'a>(
+    bytes: &'a [u8],
+    scope: Scope<'_>,
+    name: &str,
+) -> Result<Option<&'a [u8]>, FileError> {
+    let layout = scan(bytes, scope)?;
     Ok(layout.servers.and_then(|(_, servers)| {
         servers
             .members
@@ -105,8 +222,8 @@ pub(crate) fn member<'a>(bytes: &'a [u8], name: &str) -> Result<Option<&'a [u8]>
     }))
 }
 
-fn server_names(bytes: &[u8]) -> Result<Vec<String>, FileError> {
-    Ok(scan(bytes)?
+fn server_names(bytes: &[u8], scope: Scope<'_>) -> Result<Vec<String>, FileError> {
+    Ok(scan(bytes, scope)?
         .servers
         .map(|(_, servers)| {
             servers
@@ -239,21 +356,26 @@ fn pretty(value: &[u8], indent: &[u8], unit: &[u8], newline: &[u8], out: &mut dy
 }
 
 /// An edit session over one file. Each step rescans, so spans are never stale.
-struct Editor {
+struct Editor<'a> {
     text: Bytes,
     newline: &'static [u8],
+    scope: Scope<'a>,
 }
-impl Editor {
-    fn new(text: Bytes) -> Self {
+impl<'a> Editor<'a> {
+    fn new(text: Bytes, scope: Scope<'a>) -> Self {
         let newline: &'static [u8] = if text.windows(2).any(|pair| pair == b"\r\n") {
             b"\r\n"
         } else {
             b"\n"
         };
-        Self { text, newline }
+        Self {
+            text,
+            newline,
+            scope,
+        }
     }
     fn layout(&self) -> Result<Layout, FileError> {
-        scan(&self.text)
+        scan(&self.text, self.scope)
     }
     /// Whitespace before `at` on its line, or `None` when other text precedes it
     /// there or no line break precedes it (a single-line layout).
@@ -275,13 +397,13 @@ impl Editor {
     fn deeper(indent: Vec<u8>) -> Vec<u8> {
         [indent.as_slice(), Self::unit(&indent)].concat()
     }
-    /// Indent for a new member of `object`; `parent` is the member that holds it.
-    fn member_indent(&self, object: &Object, parent: Option<&Member>) -> Option<Vec<u8>> {
+    /// Indent for a new member of `object`; `parent` is the start of the member that holds it.
+    fn member_indent(&self, object: &Object, parent: Option<usize>) -> Option<Vec<u8>> {
         if let Some(last) = object.members.last() {
             return self.indent(last.start);
         }
         match parent {
-            Some(parent) => self.indent(parent.start).map(Self::deeper),
+            Some(parent) => self.indent(parent).map(Self::deeper),
             None => self.text[object.open + 1..object.close]
                 .contains(&b'\n')
                 .then(|| Self::deeper(Vec::new())),
@@ -374,13 +496,14 @@ impl Editor {
         if layout.servers.is_some() {
             return Ok(());
         }
-        let indent = self.member_indent(&layout.top, None);
+        let indent = self.member_indent(&layout.top, layout.holder);
         let entry: &[u8] = if indent.is_some() {
             b"\"mcpServers\": {}"
         } else {
             b"\"mcpServers\":{}"
         };
-        self.insert(&layout.top, None, entry, true, indent.as_deref());
+        let top = layout.holder.is_none();
+        self.insert(&layout.top, None, entry, top, indent.as_deref());
         Ok(())
     }
     /// Sets server `name`. A present member keeps its key and separator; only the
@@ -408,7 +531,7 @@ impl Editor {
             .members
             .iter()
             .position(|other| other.key.as_str() > name && appended.contains(other.key.as_str()));
-        let indent = self.member_indent(&servers, Some(&layout.top.members[key]));
+        let indent = self.member_indent(&servers, Some(layout.top.members[key].start));
         let entry = self.entry(name, value, raw, indent.as_deref());
         self.insert(&servers, before, &entry, false, indent.as_deref());
         Ok(())
@@ -427,7 +550,7 @@ impl Editor {
         let layout = self.layout()?;
         if let Some((index, servers)) = layout.servers {
             if servers.members.is_empty() {
-                self.remove(&layout.top, index, true);
+                self.remove(&layout.top, index, layout.holder.is_none());
             }
         }
         Ok(())
@@ -466,20 +589,25 @@ pub(crate) struct Outcome {
 }
 
 /// Plans the new file. `created_*` come from the previous state when Seiri owns servers.
+///
+/// A project scope needs the file and its member; it never creates either, so
+/// `created_file` stays false there.
 pub(crate) fn plan(
     current: Option<&[u8]>,
+    scope: Scope<'_>,
     wanted: &BTreeMap<String, Bytes>,
     owned: &[Owned<'_>],
     created: Option<(bool, bool)>,
 ) -> Result<Outcome, FileError> {
     let text = match current {
         Some(bytes) => {
-            validate(bytes)?;
+            validate(bytes, scope)?;
             Zeroizing::new(bytes.to_vec())
         }
-        None => Zeroizing::new(b"{\n}\n".to_vec()),
+        None if scope == Scope::Global => Zeroizing::new(b"{\n}\n".to_vec()),
+        None => return Err(FileError),
     };
-    let mut editor = Editor::new(text);
+    let mut editor = Editor::new(text, scope);
     let had_key = current.is_some() && editor.layout()?.servers.is_some();
     let (created_file, created_key) = match created {
         Some((file, key)) => (file || current.is_none(), key || !had_key),
@@ -493,7 +621,7 @@ pub(crate) fn plan(
         .chain(previous.keys().copied())
         .collect();
     let present: BTreeSet<String> = current
-        .map(server_names)
+        .map(|bytes| server_names(bytes, scope))
         .transpose()?
         .unwrap_or_default()
         .into_iter()
@@ -511,7 +639,7 @@ pub(crate) fn plan(
     let mut rows = Vec::new();
     for name in names {
         let value = current
-            .map(|bytes| member(bytes, name))
+            .map(|bytes| member(bytes, scope, name))
             .transpose()?
             .flatten();
         let value = value.map(|value| Zeroizing::new(value.to_vec()));
@@ -579,25 +707,30 @@ pub(crate) fn plan(
 
 /// Server-level undo: reverts each server that differs between `before` and `after`,
 /// only if `current` still holds the `after` value. `None` is a conflict.
-pub(crate) fn revert(before: Option<&[u8]>, after: Option<&[u8]>, current: &[u8]) -> Option<Bytes> {
+pub(crate) fn revert(
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    current: &[u8],
+    scope: Scope<'_>,
+) -> Option<Bytes> {
     let names: BTreeSet<String> = [before, after]
         .into_iter()
         .flatten()
-        .map(server_names)
+        .map(|bytes| server_names(bytes, scope))
         .collect::<Result<Vec<_>, _>>()
         .ok()?
         .into_iter()
         .flatten()
         .collect();
-    let mut editor = Editor::new(Zeroizing::new(current.to_vec()));
+    let mut editor = Editor::new(Zeroizing::new(current.to_vec()), scope);
     let none = BTreeSet::new();
     for name in &names {
-        let old = before.and_then(|bytes| member(bytes, name).ok().flatten());
-        let new = after.and_then(|bytes| member(bytes, name).ok().flatten());
+        let old = before.and_then(|bytes| member(bytes, scope, name).ok().flatten());
+        let new = after.and_then(|bytes| member(bytes, scope, name).ok().flatten());
         if same(old, new) {
             continue;
         }
-        let now = member(&editor.text, name)
+        let now = member(&editor.text, scope, name)
             .ok()?
             .map(|v| Zeroizing::new(v.to_vec()));
         if !same(now.as_deref().map(|v| &v[..]), new) {
@@ -609,7 +742,7 @@ pub(crate) fn revert(before: Option<&[u8]>, after: Option<&[u8]>, current: &[u8]
         }
     }
     let had_key = before
-        .map(|bytes| scan(bytes).map(|layout| layout.servers.is_some()))
+        .map(|bytes| scan(bytes, scope).map(|layout| layout.servers.is_some()))
         .transpose()
         .ok()?
         .unwrap_or(false);

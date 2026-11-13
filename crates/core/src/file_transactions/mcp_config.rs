@@ -36,20 +36,27 @@ impl FileTransactions {
         }
     }
 
-    /// Commits the state without MCP ownership as a record that undo refuses, then
-    /// removes the key marker, so the next MCP apply may create a new key. Both steps
-    /// run under one lock. Old encrypted sides stay unreadable.
-    pub(crate) fn release_mcp(
+    /// Commits the state of this scope without MCP ownership as a record that undo
+    /// refuses. Old encrypted sides stay unreadable. Run once per scope, then
+    /// [`Self::release_mcp_marker`].
+    pub(crate) fn release_mcp_record(
         &self,
         id: String,
-        changes: Option<Vec<FileChange>>,
+        changes: Vec<FileChange>,
     ) -> Result<(), TransactionError> {
         let _lock = self.lock()?;
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
-        if let Some(changes) = changes {
-            self.apply_locked(id, changes, true, |_| Ok(()))?;
+        self.apply_locked(id, changes, true, |_| Ok(())).map(|_| ())
+    }
+
+    /// Removes the key marker, so the next MCP apply may create a new key. It runs after
+    /// every scope was released; a repeated release finds no MCP ownership and ends here.
+    pub(crate) fn release_mcp_marker(&self) -> Result<(), TransactionError> {
+        let _lock = self.lock()?;
+        if !self.backup_key_unreadable()? {
+            return Err(TransactionError::Conflict);
         }
         match self.seiri.remove_file(KEY_MARKER) {
             Ok(()) => Ok(()),
@@ -89,10 +96,20 @@ impl FileTransactions {
             return Ok(());
         }
         let now = current.as_deref().ok_or(TransactionError::Conflict)?;
+        let key = match &self.project {
+            Some(project) => Some(mcp_overlay::claude_key(
+                project.path.to_str().ok_or(TransactionError::Invalid)?,
+            )),
+            None => None,
+        };
+        let scope = key
+            .as_deref()
+            .map_or(mcp_overlay::Scope::Global, mcp_overlay::Scope::project);
         let mut merged = mcp_overlay::revert(
             change.replacement.as_deref(),
             change.expected.as_deref(),
             now,
+            scope,
         )
         .ok_or(TransactionError::Conflict)?;
         change.expected = current.take();

@@ -1,15 +1,18 @@
 //! Project file activation ([ADR 0027]): copies into `<project>/.claude/`,
-//! `CLAUDE.local.md` and `.claude/settings.local.json`. Project MCP servers follow later.
+//! `CLAUDE.local.md`, `.claude/settings.local.json` and MCP servers in
+//! `~/.claude.json` · `projects.<key>.mcpServers`.
 use super::{
-    acknowledge, desired_files, key, parse_state, plan_files, plan_settings, ActivationError,
+    acknowledge, desired_files, key, mcp, parse_state, plan_files, plan_settings, ActivationError,
     ActivationView, Archives, ChangeSummary, Draft, FilePlan, ManagedState, PreparedActivation,
 };
 use crate::{
+    backup_crypto::Vault,
     file_transactions::{
         self, FileChange, FileTransactions, ProjectScope, TargetFile, TransactionError,
         TransactionRecord, PROJECT_FOLDERS,
     },
     mcp::NativeSecretStore,
+    mcp_overlay::{claude_key, Scope as McpScope},
     profile_store::{unique_id, ProfileStore},
     profiles::Scope,
     project_store::ProjectStore,
@@ -29,6 +32,25 @@ pub fn prepare_project(
     claude: &Path,
     name: &str,
 ) -> Draft {
+    prepare_project_with_vault(
+        projects,
+        project,
+        seiri,
+        claude,
+        name,
+        Arc::new(NativeSecretStore),
+    )
+}
+
+/// `vault` resolves MCP secrets and holds the backup key for `~/.claude.json` sides.
+pub fn prepare_project_with_vault(
+    projects: &ProjectStore,
+    project: &str,
+    seiri: &Path,
+    claude: &Path,
+    name: &str,
+    vault: Arc<dyn Vault>,
+) -> Draft {
     let mut view = ActivationView::empty();
     let sessions = crate::session_detect::scan(claude);
     view.running_sessions = sessions.running;
@@ -40,6 +62,7 @@ pub fn prepare_project(
         seiri,
         claude,
         name,
+        vault,
         &mut view,
         &mut details,
     );
@@ -51,6 +74,7 @@ pub fn prepare_project(
         Err(error) => {
             view.changes.clear();
             view.settings.clear();
+            view.mcp.clear();
             view.blockers.push(error.to_string());
             view.blockers.extend(details);
             Draft { view, plan: None }
@@ -58,27 +82,27 @@ pub fn prepare_project(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan(
     projects: &ProjectStore,
     project: &str,
     seiri: &Path,
     claude: &Path,
     name: &str,
+    vault: Arc<dyn Vault>,
     view: &mut ActivationView,
     details: &mut Vec<String>,
 ) -> Result<PreparedActivation, ActivationError> {
     let scope = scope(projects, project)?;
     let transactions =
-        FileTransactions::open_project(seiri, claude, scope.clone()).map_err(project_error)?;
+        FileTransactions::open_project_with_keys(seiri, claude, scope.clone(), vault.clone())
+            .map_err(project_error)?;
     view.recovery_required = transactions.has_pending()?;
     if view.recovery_required {
         return Err(ActivationError::RecoveryRequired);
     }
     let state_bytes = transactions.read(&TargetFile::ActivationState)?;
     let state = parse_state(state_bytes.as_deref())?;
-    if state.as_ref().is_some_and(|state| state.mcp.is_some()) {
-        return Err(ActivationError::Unavailable);
-    }
     if let Some(state) = &state {
         view.active_profile = Some(state.profile.clone());
         view.undo_transaction = Some(state.transaction.clone());
@@ -86,9 +110,6 @@ fn plan(
     let document = profiles(projects, project)?
         .load(name)
         .map_err(|_| ActivationError::Unavailable)?;
-    if !document.summary().mcp.is_empty() {
-        return Err(ActivationError::ProjectMcp);
-    }
     let desired = desired_files(&document, seiri, Scope::Project)?;
     let mut secrets = BTreeSet::new();
     for file in desired.values() {
@@ -111,8 +132,10 @@ fn plan(
     };
     let mut old = BTreeMap::new();
     let mut owned_settings = None;
+    let mut owned_mcp = None;
     if let Some(mut state) = state {
         owned_settings = state.settings.take();
+        owned_mcp = state.mcp.take();
         if archives.state(&state.transaction)?.as_ref() != state_bytes.as_ref() {
             return Err(ActivationError::Conflict);
         }
@@ -153,6 +176,24 @@ fn plan(
         &mut changes,
         ".claude/settings.local.json",
     )?;
+    let mcp_key = claude_key(
+        scope
+            .path
+            .to_str()
+            .ok_or(ActivationError::ProjectUnavailable)?,
+    );
+    let mcp = mcp::plan(
+        &transactions,
+        vault.as_ref(),
+        seiri,
+        &document.summary().mcp,
+        McpScope::project(&mcp_key),
+        owned_mcp,
+        &mut archives,
+        &id,
+        view,
+        &mut changes,
+    )?;
     list_new_folders(&transactions, &changes, view)?;
     let keys: Vec<String> = view
         .settings
@@ -177,7 +218,7 @@ fn plan(
         transaction: id.clone(),
         files,
         settings,
-        mcp: None,
+        mcp: mcp.ownership,
     };
     let encoded = serde_json::to_vec(&state).map_err(|_| ActivationError::Unavailable)?;
     changes.push(FileChange {
@@ -193,8 +234,8 @@ fn plan(
         changes,
         sources,
         links: BTreeMap::new(),
-        mcp: BTreeMap::new(),
-        vault: Arc::new(NativeSecretStore),
+        mcp: mcp.resolved,
+        vault,
         project: Some(scope),
     })
 }
@@ -219,10 +260,14 @@ impl PreparedActivation {
         let document = profiles(projects, &planned.id)?
             .load(&self.profile)
             .map_err(|_| ActivationError::Conflict)?;
+        let names: Vec<String> = self.mcp.keys().cloned().collect();
+        if !names.is_empty() {
+            mcp::check_os(McpScope::project(""), std::env::consts::OS)?;
+        }
         if document.to_toml() != self.profile_source
-            || !document.summary().mcp.is_empty()
             || !self.links.is_empty()
-            || !self.mcp.is_empty()
+            || document.summary().mcp.iter().collect::<BTreeSet<_>>() != names.iter().collect()
+            || mcp::resolve(seiri, &names, self.vault.as_ref())? != self.mcp
         {
             return Err(ActivationError::Conflict);
         }
@@ -232,8 +277,13 @@ impl PreparedActivation {
         if scope(projects, &planned.id)? != planned {
             return Err(ActivationError::Conflict);
         }
-        let transactions = FileTransactions::open_project(seiri, claude, planned.clone())
-            .map_err(project_error)?;
+        let transactions = FileTransactions::open_project_with_keys(
+            seiri,
+            claude,
+            planned.clone(),
+            self.vault.clone(),
+        )
+        .map_err(project_error)?;
         transactions
             .apply_checked(self.id, self.changes, || {
                 match projects.activation_scope(&planned.id) {
@@ -253,9 +303,30 @@ pub fn undo_project(
     id: &str,
     acknowledged: bool,
 ) -> Result<TransactionRecord, ActivationError> {
+    undo_project_with_vault(
+        projects,
+        project,
+        seiri,
+        claude,
+        id,
+        acknowledged,
+        Arc::new(NativeSecretStore),
+    )
+}
+
+pub fn undo_project_with_vault(
+    projects: &ProjectStore,
+    project: &str,
+    seiri: &Path,
+    claude: &Path,
+    id: &str,
+    acknowledged: bool,
+    vault: Arc<dyn Vault>,
+) -> Result<TransactionRecord, ActivationError> {
     acknowledge(acknowledged)?;
-    let transactions = FileTransactions::open_project(seiri, claude, scope(projects, project)?)
-        .map_err(project_error)?;
+    let transactions =
+        FileTransactions::open_project_with_keys(seiri, claude, scope(projects, project)?, vault)
+            .map_err(project_error)?;
     let bytes = transactions.read(&TargetFile::ActivationState)?;
     let state = parse_state(bytes.as_deref())?.ok_or(ActivationError::Conflict)?;
     if state.transaction != id {
@@ -265,13 +336,18 @@ pub fn undo_project(
 }
 
 /// Recovery of a pending project record. The project store sits next to the Claude root.
-pub(super) fn recover(seiri: &Path, claude: &Path, project: &str) -> Result<(), ActivationError> {
+pub(super) fn recover(
+    seiri: &Path,
+    claude: &Path,
+    project: &str,
+    vault: Arc<dyn Vault>,
+) -> Result<(), ActivationError> {
     let home = claude.parent().ok_or(ActivationError::Unavailable)?;
     let projects = ProjectStore::new(seiri.to_owned(), home.to_owned());
     let scope = projects
         .activation_scope(project)
         .map_err(|_| ActivationError::RecoveryRequired)?;
-    FileTransactions::open_project(seiri, claude, scope)
+    FileTransactions::open_project_with_keys(seiri, claude, scope, vault)
         .map_err(|_| ActivationError::RecoveryRequired)?
         .recover()
         .map(|_| ())

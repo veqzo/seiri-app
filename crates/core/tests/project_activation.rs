@@ -259,15 +259,18 @@ fn a_secret_in_copied_content_blocks_without_showing_it() {
 }
 
 #[test]
-fn project_mcp_servers_block_for_now() {
+fn project_mcp_servers_block_without_a_resolvable_server_or_a_supported_system() {
     let f = Fixture::new();
     f.profile("dev", "mcp=['server']");
     let draft = f.draft("dev");
     assert!(draft.plan.is_none());
-    assert_eq!(
-        draft.view.blockers[0],
-        ActivationError::ProjectMcp.to_string()
-    );
+    // The server is not in the library; project MCP is verified on Windows only.
+    let expected = if cfg!(windows) {
+        ActivationError::McpUnavailable
+    } else {
+        ActivationError::ProjectMcpOs
+    };
+    assert_eq!(draft.view.blockers[0], expected.to_string());
 }
 
 #[test]

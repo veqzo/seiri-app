@@ -167,6 +167,35 @@ impl ProjectStore {
         })
     }
 
+    /// IDs of the projects that hold an `activation-state.json` (a plain file, links are
+    /// not followed); the release of MCP ownership visits each of them. Entries with an
+    /// invalid name are skipped; a listing error is an error.
+    pub(crate) fn ids_with_state(&self) -> Result<Vec<String>, StoreError> {
+        let directory = match self.projects_directory(false) {
+            Ok(path) => path,
+            Err(StoreError::NotFound) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut ids = Vec::new();
+        for (index, entry) in fs::read_dir(directory).map_err(io)?.enumerate() {
+            if index >= MAX_PROJECTS {
+                return Err(StoreError::Limit);
+            }
+            let entry = entry.map_err(io)?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if validate_id(&id).is_ok()
+                && fs::symlink_metadata(entry.path().join(ACTIVE_STATE))
+                    .is_ok_and(|meta| meta.is_file())
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Activation writes `activation-state.json` under this lock, so the inactive check holds.
     fn lock(&self) -> Result<fs::File, StoreError> {
         check_directory(&self.root, false)?;

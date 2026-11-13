@@ -841,12 +841,12 @@ fn a_lost_key_never_creates_a_second_key_and_recovery_skips_the_mcp_file() {
     assert_eq!(f.bytes(".claude.json"), b"{\"mcpServers\": {}}");
     assert!(!store.pending_key_missing().unwrap());
     assert!(store.backup_key_unreadable().unwrap());
-    store.release_mcp(unique_id(), None).unwrap();
+    store.release_mcp_marker().unwrap();
     assert!(!f.0.join("seiri/backup-key-in-use").exists());
     store.backup_key(true).unwrap();
     assert!(vault.0.lock().unwrap().is_some());
     assert_eq!(
-        store.release_mcp(unique_id(), None),
+        store.release_mcp_marker(),
         Err(TransactionError::Conflict),
         "a working key is never released"
     );

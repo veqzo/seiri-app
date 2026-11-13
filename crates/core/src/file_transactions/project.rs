@@ -4,13 +4,14 @@ use super::{
     child, known, marker, publish, unavailable, valid_id, FileChange, FileTransactions, TargetFile,
     TransactionError, TransactionRecord,
 };
-use crate::{profile_store::unique_id, safe_fs};
+use crate::{backup_crypto::Vault, profile_store::unique_id, safe_fs};
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
 use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -60,6 +61,21 @@ impl FileTransactions {
         };
         drop(transactions.claude_folder(false)?);
         Ok(transactions)
+    }
+
+    /// Also admits `mcpConfig` for the project member of `~/.claude.json` ([ADR 0027]).
+    pub(crate) fn open_project_with_keys(
+        seiri_root: &Path,
+        claude_root: &Path,
+        scope: ProjectScope,
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        let home = claude_root.parent().ok_or(TransactionError::Unavailable)?;
+        Ok(Self {
+            home: Some(safe_fs::open_root(home).map_err(unavailable)?),
+            keys: Some(keys),
+            ..Self::open_project(seiri_root, claude_root, scope)?
+        })
     }
 
     /// The exit when a project record cannot be recovered or undone because its folder
@@ -119,7 +135,7 @@ impl FileTransactions {
 
     fn release_pending(&self, id: &str) -> Result<(), TransactionError> {
         let (record, changes) = self
-            .load(id)
+            .load_with(id, true)
             .map_err(|_| TransactionError::RecoveryRequired)?;
         if !marker(&record, "completed")? {
             if let Some(change) = changes
@@ -165,11 +181,13 @@ impl FileTransactions {
 
     pub(super) fn check_scope(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
         if self.project.is_some()
-            && changes.iter().any(|change| {
-                matches!(
-                    change.target,
-                    TargetFile::SkillLink { .. } | TargetFile::McpConfig
-                )
+            && changes.iter().any(|change| match change.target {
+                TargetFile::SkillLink { .. } => true,
+                TargetFile::McpConfig => {
+                    self.keys.is_none()
+                        || !crate::mcp_overlay::project_os_supported(std::env::consts::OS)
+                }
+                _ => false,
             })
         {
             return Err(TransactionError::Invalid);

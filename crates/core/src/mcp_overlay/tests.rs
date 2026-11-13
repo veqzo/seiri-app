@@ -33,22 +33,34 @@ fn switch(
             baseline: baseline.as_deref(),
         })
         .collect();
-    let outcome = plan(current, &wanted(profile), &owned, state.created).unwrap();
+    let outcome = plan(
+        current,
+        Scope::Global,
+        &wanted(profile),
+        &owned,
+        state.created,
+    )
+    .unwrap();
     let bytes = outcome.bytes.as_ref().map(|bytes| bytes.to_vec());
     let servers = outcome
         .servers
         .iter()
         .map(|(name, baseline)| {
-            let written = member(bytes.as_deref().unwrap(), name).unwrap().unwrap();
+            let written = member(bytes.as_deref().unwrap(), Scope::Global, name)
+                .unwrap()
+                .unwrap();
             let baseline = match baseline {
                 Baseline::Keep => state
                     .servers
                     .iter()
                     .find(|(owned, ..)| owned == name)
                     .and_then(|(.., baseline)| baseline.clone()),
-                Baseline::Current => {
-                    Some(member(current.unwrap(), name).unwrap().unwrap().to_vec())
-                }
+                Baseline::Current => Some(
+                    member(current.unwrap(), Scope::Global, name)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec(),
+                ),
                 Baseline::Absent => None,
             };
             (name.clone(), written.to_vec(), baseline)
@@ -122,7 +134,10 @@ fn an_existing_server_is_taken_over_and_restored_in_place() {
     let taken = taken.unwrap();
     // A single-line file stays single-line.
     assert!(!taken.contains(&b'\n'));
-    assert_eq!(member(&taken, "a").unwrap().unwrap(), RESOLVED_A);
+    assert_eq!(
+        member(&taken, Scope::Global, "a").unwrap().unwrap(),
+        RESOLVED_A
+    );
     assert_eq!(
         state.servers[0].2.as_deref(),
         Some(&br#"{"command":"old"}"#[..])
@@ -166,7 +181,7 @@ fn a_reformatted_value_is_no_change_and_an_edited_value_is_released() {
     assert_eq!(same_file.unwrap(), compact);
     let (removed, _, _) = switch(Some(&compact), &[], &state);
     let removed = removed.unwrap();
-    assert!(member(&removed, "a").unwrap().is_none());
+    assert!(member(&removed, Scope::Global, "a").unwrap().is_none());
     assert!(removed.starts_with(b"{\"tipsHistory\":{},"));
 
     let edited = String::from_utf8(a)
@@ -198,7 +213,7 @@ fn invalid_files_are_rejected() {
         b"{\"a\":1} x",
     ] {
         assert!(
-            plan(Some(file), &wanted(&[]), &[], None).is_err(),
+            plan(Some(file), Scope::Global, &wanted(&[]), &[], None).is_err(),
             "{file:?}"
         );
     }
@@ -220,7 +235,13 @@ fn revert_undoes_only_the_servers_of_the_transaction() {
     let current = String::from_utf8(after.clone())
         .unwrap()
         .replace("\"numStartups\": 3", "\"numStartups\": 4");
-    let reverted = revert(Some(CLAUDE), Some(&after), current.as_bytes()).unwrap();
+    let reverted = revert(
+        Some(CLAUDE),
+        Some(&after),
+        current.as_bytes(),
+        Scope::Global,
+    )
+    .unwrap();
     assert_eq!(
         reverted.as_slice(),
         String::from_utf8(CLAUDE.to_vec())
@@ -229,5 +250,7 @@ fn revert_undoes_only_the_servers_of_the_transaction() {
             .as_bytes()
     );
     let edited = current.replace("\"x\"", "\"y\"");
-    assert!(revert(Some(CLAUDE), Some(&after), edited.as_bytes()).is_none());
+    assert!(revert(Some(CLAUDE), Some(&after), edited.as_bytes(), Scope::Global).is_none());
 }
+
+mod project;

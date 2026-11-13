@@ -184,11 +184,19 @@ struct Manifest {
     version: u8,
     id: String,
     entries: Vec<Entry>,
+    /// Version 6: the registered project whose files the record changes (ADR 0027).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// File ID of the project folder at apply time; recovery requires the same folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<(u64, u64)>,
 }
 
 /// Existing trusted roots only. It is never constructed from frontend paths.
@@ -201,6 +209,8 @@ pub struct FileTransactions {
     /// The parent of the Claude root, which holds `.claude.json`.
     home: Option<Dir>,
     keys: Option<Arc<dyn Vault>>,
+    /// Set for a project transaction; targets then resolve below the project folder.
+    project: Option<ProjectScope>,
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
@@ -211,6 +221,7 @@ impl FileTransactions {
             skills: claude_root.join("skills"),
             home: None,
             keys: None,
+            project: None,
         })
     }
 
@@ -252,6 +263,7 @@ impl FileTransactions {
             return Err(TransactionError::RecoveryRequired);
         }
         validate_changes(&changes)?;
+        self.check_scope(&changes)?;
         if changes
             .iter()
             .all(|change| change.expected == change.replacement)
@@ -277,8 +289,10 @@ impl FileTransactions {
             .any(|change| change.target == TargetFile::McpConfig)
             .then(|| self.backup_key(true))
             .transpose()?;
+        let project = self.project.as_ref().map(|scope| scope.id.clone());
         let manifest = Manifest {
-            version: 5,
+            version: if project.is_some() { 6 } else { 5 },
+            project: project.clone(),
             id: id.clone(),
             entries: changes
                 .iter()
@@ -309,8 +323,12 @@ impl FileTransactions {
             // Undo would restore MCP ownership that points to unreadable records.
             publish(&record, RELEASED, b"1")?;
         }
-        let pointer = serde_json::to_vec(&Pending { id: id.clone() })
-            .map_err(|_| TransactionError::Invalid)?;
+        let pointer = serde_json::to_vec(&Pending {
+            id: id.clone(),
+            project,
+            identity: self.project.as_ref().map(|scope| scope.identity),
+        })
+        .map_err(|_| TransactionError::Invalid)?;
         publish(&self.seiri, PENDING, &pointer).map_err(|_| TransactionError::RecoveryRequired)?;
         let result = (|| {
             // Recheck the entire plan after the durable backup and lock exist.
@@ -396,6 +414,11 @@ impl FileTransactions {
         let Some(pending) = self.pending()? else {
             return Ok(Recovery::NothingPending);
         };
+        if pending.project.as_deref() != self.project_id()
+            || pending.identity != self.project.as_ref().map(|scope| scope.identity)
+        {
+            return Err(TransactionError::RecoveryRequired);
+        }
         let (record, changes) = self
             .load_with(&pending.id, skip_mcp)
             .map_err(|_| TransactionError::RecoveryRequired)?;
@@ -409,6 +432,7 @@ impl FileTransactions {
             return Err(TransactionError::RecoveryRequired);
         }
         if completed {
+            self.clean_temporaries(&changes)?;
             self.clear_pending()?;
             return Ok(Recovery::Completed(result));
         }
@@ -418,6 +442,7 @@ impl FileTransactions {
             publish(&record, "rolled-back", b"1")
                 .map_err(|_| TransactionError::RecoveryRequired)?;
         }
+        self.clean_temporaries(&changes)?;
         self.clear_pending()?;
         Ok(Recovery::RolledBack(result))
     }
@@ -427,7 +452,13 @@ impl FileTransactions {
             Ok(bytes) => {
                 let pointer: Pending = serde_json::from_slice(&bytes)
                     .map_err(|_| TransactionError::RecoveryRequired)?;
-                if !valid_id(&pointer.id) {
+                if !valid_id(&pointer.id)
+                    || pointer
+                        .project
+                        .as_deref()
+                        .is_some_and(|id| !project::valid_project_id(id))
+                    || pointer.project.is_some() != pointer.identity.is_some()
+                {
                     return Err(TransactionError::RecoveryRequired);
                 }
                 Ok(Some(pointer))
@@ -498,17 +529,18 @@ impl FileTransactions {
     }
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
         if let TargetFile::SkillLink { name } = target {
+            if self.project.is_some() {
+                return Err(TransactionError::Invalid);
+            }
             return self.read_link(name);
         }
         if *target == TargetFile::McpConfig {
             return self.read_mcp();
         }
-        let root = if *target == TargetFile::ActivationState {
-            &self.seiri
-        } else {
-            &self.claude
+        let Some((root, path)) = self.location(target, false)? else {
+            return Ok(None);
         };
-        match safe_fs::read(root, &target.path()?, target.limit()) {
+        match safe_fs::read(&root, &path, target.limit()) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(TransactionError::Invalid),
@@ -523,19 +555,19 @@ impl FileTransactions {
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
         if let TargetFile::SkillLink { name } = target {
+            if self.project.is_some() {
+                return Err(TransactionError::Invalid);
+            }
             return self.write_link(name, bytes);
         }
         let guard = || self.check_target(target, expected);
         if *target == TargetFile::McpConfig {
             return self.write_mcp(bytes, guard);
         }
-        let path = target.path()?;
-        let root = if *target == TargetFile::ActivationState {
-            &self.seiri
-        } else {
-            &self.claude
+        let Some((mut parent, path)) = self.location(target, bytes.is_some())? else {
+            // A missing folder holds no file to remove.
+            return guard();
         };
-        let mut parent = root.try_clone().map_err(unavailable)?;
         for part in path.parent().ok_or(TransactionError::Invalid)?.components() {
             parent = child(
                 &parent,
@@ -713,7 +745,9 @@ impl FileTransactions {
             .map_err(unavailable)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if !matches!(manifest.version, 1..=5)
+        if !matches!(manifest.version, 1..=6)
+            || (manifest.version == 6) != manifest.project.is_some()
+            || manifest.project.as_deref() != self.project_id()
             || manifest.id != id
             || manifest.entries.is_empty()
             || manifest.entries.len() > MAX_FILES
@@ -727,6 +761,11 @@ impl FileTransactions {
                 || (manifest.version < 3 && matches!(entry.target, TargetFile::SkillLink { .. }))
                 || (manifest.version < 4 && entry.target == TargetFile::Settings)
                 || (manifest.version < 5 && entry.target == TargetFile::McpConfig)
+                || (manifest.version == 6
+                    && matches!(
+                        entry.target,
+                        TargetFile::SkillLink { .. } | TargetFile::McpConfig
+                    ))
             {
                 return Err(TransactionError::Invalid);
             }
@@ -901,8 +940,10 @@ fn validate_paths(paths: &[PathBuf]) -> Result<(), TransactionError> {
 }
 
 mod mcp_config;
+mod project;
 use crate::backup_crypto::OVERHEAD;
 use mcp_config::stored;
+pub(crate) use project::{folder_identity, ProjectScope, PROJECT_FOLDERS};
 #[cfg(test)]
 mod tests;
 fn child(parent: &Dir, name: &str, create: bool) -> Result<Dir, TransactionError> {

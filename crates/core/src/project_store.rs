@@ -5,7 +5,7 @@ use crate::profile_store::{
     StoreError,
 };
 use crate::{
-    file_transactions::{lock_seiri, TransactionError},
+    file_transactions::{folder_identity, lock_seiri, ProjectScope, TransactionError},
     safe_fs,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ const MAX_PROJECTS: usize = 512;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const RECORD: &str = "project.json";
 const ACTIVE_STATE: &str = "activation-state.json";
+const PENDING: &str = "activation-pending.json";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectSummary {
@@ -150,6 +151,22 @@ impl ProjectStore {
         fs::rename(&directory, &backup).map_err(io)
     }
 
+    /// The activation target of a registered project. Takes no lock: activation calls it
+    /// again under the transaction lock. Fails when the folder moved, became a link or
+    /// protected, or when another readable registration names the same folder.
+    pub(crate) fn activation_scope(&self, id: &str) -> Result<ProjectScope, StoreError> {
+        let path = self.load(id)?;
+        if self.checked_folder(&path, Some(id))? != path {
+            return Err(StoreError::Conflict);
+        }
+        let root = safe_fs::open_root(&path).map_err(|_| StoreError::UnsafePath)?;
+        Ok(ProjectScope {
+            id: id.to_owned(),
+            path,
+            identity: folder_identity(&root).map_err(io)?,
+        })
+    }
+
     /// Activation writes `activation-state.json` under this lock, so the inactive check holds.
     fn lock(&self) -> Result<fs::File, StoreError> {
         check_directory(&self.root, false)?;
@@ -202,12 +219,19 @@ impl ProjectStore {
         Ok(path)
     }
 
+    /// No project state and no pending transaction of any scope.
     fn ensure_inactive(&self, directory: &Path) -> Result<(), StoreError> {
-        match fs::symlink_metadata(directory.join(ACTIVE_STATE)) {
-            Ok(_) => Err(StoreError::ProjectActive),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io(error)),
+        for (path, error) in [
+            (directory.join(ACTIVE_STATE), StoreError::ProjectActive),
+            (self.root.join(PENDING), StoreError::Busy),
+        ] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Err(error),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(error)),
+            }
         }
+        Ok(())
     }
 
     /// Canonical, unprotected, not yet registered folder. `own` skips that registration.
@@ -369,9 +393,7 @@ fn inside(path: &Path, parent: &Path) -> bool {
 
 /// Device and inode on Unix, volume serial and file index on Windows, read from an open handle.
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use cap_fs_ext::MetadataExt;
-    let metadata = safe_fs::open_root(path).ok()?.dir_metadata().ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    folder_identity(&safe_fs::open_root(path).ok()?).ok()
 }
 
 #[cfg(test)]

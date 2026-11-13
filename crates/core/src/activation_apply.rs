@@ -3,8 +3,8 @@ use crate::{
     activation::{self, Budget},
     backup_crypto::Vault,
     file_transactions::{
-        self, FileChange, FileTransactions, TargetFile, TransactionArchive, TransactionError,
-        TransactionRecord,
+        self, FileChange, FileTransactions, ProjectScope, TargetFile, TransactionArchive,
+        TransactionError, TransactionRecord,
     },
     library::Kind,
     mcp::NativeSecretStore,
@@ -22,7 +22,9 @@ use std::{
 };
 
 mod mcp;
+mod project;
 mod release;
+pub use project::{prepare_project, undo_project};
 pub use release::{release_mcp, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;
@@ -57,6 +59,10 @@ pub enum ActivationError {
     McpUnavailable,
     McpFile,
     Keyring,
+    ProjectUnavailable,
+    ProjectItem,
+    ProjectMcp,
+    Secret,
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,6 +79,10 @@ impl std::fmt::Display for ActivationError {
             Self::McpUnavailable => "An MCP server of the profile cannot be resolved. Check that it exists in the library and that its secrets are in the OS keyring, then refresh the preview.",
             Self::McpFile => "~/.claude.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
             Self::Keyring => "The OS keyring is locked or unavailable, or the backup key is missing. Unlock the keyring and try again. If the backup key is lost, release MCP ownership.",
+            Self::ProjectUnavailable => "The project folder is not registered, was moved, or is no longer a plain folder. Relink the project, then refresh the preview.",
+            Self::ProjectItem => "A selected skill, subagent or command already exists in the project, and Seiri does not own it. Seiri never takes over project files. Remove the item from the profile or rename it in the library.",
+            Self::ProjectMcp => "Project profiles cannot activate MCP servers yet. Remove the MCP servers from the project profile before retrying.",
+            Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
         })
     }
 }
@@ -162,6 +172,23 @@ pub struct ActivationView {
     pub running_sessions: usize,
     pub sessions_unverified: bool,
 }
+impl ActivationView {
+    fn empty() -> Self {
+        Self {
+            active_profile: None,
+            undo_transaction: None,
+            recovery_required: false,
+            mcp_release: false,
+            blockers: vec![],
+            changes: vec![],
+            settings: vec![],
+            mcp: vec![],
+            managed_files: 0,
+            running_sessions: 0,
+            sessions_unverified: false,
+        }
+    }
+}
 #[derive(Serialize)]
 pub struct ChangeSummary {
     pub target: String,
@@ -208,6 +235,8 @@ pub struct PreparedActivation {
     /// The resolved MCP values; `apply` resolves again and compares.
     mcp: BTreeMap<String, Bytes>,
     vault: Arc<dyn Vault>,
+    /// Set for a project plan; only `apply_project` accepts it.
+    project: Option<ProjectScope>,
 }
 /// A linked skill: its snapshot id and the files the snapshot holds.
 struct LinkPlan {
@@ -252,19 +281,7 @@ pub fn prepare_with_vault(
     mode: SkillMode,
     vault: Arc<dyn Vault>,
 ) -> Draft {
-    let mut view = ActivationView {
-        active_profile: None,
-        undo_transaction: None,
-        recovery_required: false,
-        mcp_release: false,
-        blockers: vec![],
-        changes: vec![],
-        settings: vec![],
-        mcp: vec![],
-        managed_files: 0,
-        running_sessions: 0,
-        sessions_unverified: false,
-    };
+    let mut view = ActivationView::empty();
     let sessions = crate::session_detect::scan(claude);
     view.running_sessions = sessions.running;
     view.sessions_unverified = sessions.unverified;
@@ -284,7 +301,7 @@ pub fn prepare_with_vault(
             view.mcp_release = state.mcp.is_some();
         }
         let document = store.load(name).map_err(|_| ActivationError::Unavailable)?;
-        let mut desired = desired_files(&document, seiri)?;
+        let mut desired = desired_files(&document, seiri, Scope::Global)?;
         let mut reads = desired.values().map(|file| file.bytes.len()).sum::<usize>()
             + state_bytes.as_ref().map_or(0, Vec::len);
         let mut archives = Archives {
@@ -316,95 +333,33 @@ pub fn prepare_with_vault(
             &id,
             archives.reads,
         )?;
-        let names: BTreeSet<_> = desired.keys().chain(old.keys()).cloned().collect();
-        if names.len() > 4095 {
-            return Err(ActivationError::Limit);
-        }
-        let mut files = Vec::new();
-        let mut changes = Vec::new();
-        let mut sources = BTreeMap::new();
-        for name in names {
-            let wanted = desired.remove(&name);
-            let managed = old.remove(&name);
-            let target = wanted
-                .as_ref()
-                .map(|file| file.target.clone())
-                .or_else(|| managed.as_ref().map(|file| file.target.clone()))
-                .ok_or(ActivationError::Unavailable)?;
-            let current = transactions.read(&target)?;
-            charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
-            if let Some(file) = &managed {
-                let expected = archives.side(
-                    view.undo_transaction
-                        .as_deref()
-                        .ok_or(ActivationError::Unavailable)?,
-                    file.index,
-                    false,
-                    &target,
-                )?;
-                if expected.is_none() || current != expected {
-                    return Err(ActivationError::Conflict);
-                }
-            }
-            if target == TargetFile::Instructions
-                && current
-                    .as_ref()
-                    .is_some_and(|bytes| has_instruction_sections(bytes))
-            {
-                return Err(ActivationError::Unsupported);
-            }
-            let index = changes.len();
-            let restoring = wanted.is_none();
-            let replacement = if let Some(wanted) = wanted {
-                sources.insert(name, index);
-                let baseline = managed.map(|file| file.baseline).unwrap_or(Location {
-                    record: id.clone(),
-                    index,
-                });
-                files.push(ManagedFile {
-                    target: target.clone(),
-                    baseline,
-                    index,
-                });
-                Some(wanted.bytes)
-            } else {
-                let baseline = managed.ok_or(ActivationError::Unavailable)?.baseline;
-                archives.side(&baseline.record, baseline.index, true, &target)?
-            };
-            if current != replacement {
-                let action = if restoring {
-                    if replacement.is_some() {
-                        "restore"
-                    } else {
-                        "remove"
-                    }
-                } else if current.is_none() {
-                    "create"
-                } else {
-                    "replace"
-                };
+        let FilePlan {
+            files,
+            mut changes,
+            sources,
+        } = plan_files(
+            &transactions,
+            desired,
+            old,
+            &mut archives,
+            &id,
+            &mut view,
+            |target| {
                 let link = matches!(target, TargetFile::SkillLink { .. });
-                view.changes.push(ChangeSummary {
-                    target: format!(
-                        "~/.claude/{}{}",
-                        key(&target)?,
-                        if link { "/ (link)" } else { "" }
-                    ),
-                    action,
-                });
-            }
-            changes.push(FileChange {
-                target,
-                expected: current,
-                replacement,
-            });
-        }
+                Ok(format!(
+                    "~/.claude/{}{}",
+                    key(target)?,
+                    if link { "/ (link)" } else { "" }
+                ))
+            },
+        )?;
         let settings = plan_settings(
             &transactions,
             &document,
             owned_settings.as_ref(),
             &mut view,
             &mut changes,
+            "~/.claude/settings.json",
         )?;
         let mcp = mcp::plan(
             &transactions,
@@ -442,6 +397,7 @@ pub fn prepare_with_vault(
             links,
             mcp: mcp.resolved,
             vault,
+            project: None,
         })
     })();
     match plan {
@@ -479,21 +435,17 @@ impl PreparedActivation {
         if document.to_toml() != self.profile_source {
             return Err(ActivationError::Conflict);
         }
-        let mut desired = desired_files(&document, seiri).map_err(|_| ActivationError::Conflict)?;
+        if self.project.is_some() {
+            return Err(ActivationError::Conflict);
+        }
+        let mut desired = desired_files(&document, seiri, Scope::Global)
+            .map_err(|_| ActivationError::Conflict)?;
         for (name, link) in &self.links {
             if fold_link(&mut desired, name, &link.id)? != link.files {
                 return Err(ActivationError::Conflict);
             }
         }
-        if desired.len() != self.sources.len() {
-            return Err(ActivationError::Conflict);
-        }
-        for (key, index) in &self.sources {
-            if desired.get(key).map(|file| &file.bytes) != self.changes[*index].replacement.as_ref()
-            {
-                return Err(ActivationError::Conflict);
-            }
-        }
+        self.check_sources(&desired)?;
         let names: Vec<String> = self.mcp.keys().cloned().collect();
         if document.summary().mcp.iter().collect::<BTreeSet<_>>() != names.iter().collect()
             || mcp::resolve(seiri, &names, self.vault.as_ref())? != self.mcp
@@ -511,6 +463,27 @@ impl PreparedActivation {
         transactions
             .apply_named(self.id, self.changes)
             .map_err(Into::into)
+    }
+}
+
+impl PreparedActivation {
+    /// The reloaded profile must still produce the planned bytes.
+    fn check_sources(&self, desired: &DesiredFiles) -> Result<(), ActivationError> {
+        if desired.len() != self.sources.len() {
+            return Err(ActivationError::Conflict);
+        }
+        for (key, index) in &self.sources {
+            let planned = self
+                .changes
+                .get(*index)
+                .ok_or(ActivationError::Conflict)?
+                .replacement
+                .as_ref();
+            if desired.get(key).map(|file| &file.bytes) != planned {
+                return Err(ActivationError::Conflict);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -548,10 +521,11 @@ pub fn recover_with_vault(
     vault: Arc<dyn Vault>,
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
-    FileTransactions::open_with_keys(seiri, claude, vault)?
-        .recover()
-        .map(|_| ())
-        .map_err(Into::into)
+    let transactions = FileTransactions::open_with_keys(seiri, claude, vault)?;
+    if let Some(id) = transactions.pending_project()? {
+        return project::recover(seiri, claude, &id);
+    }
+    transactions.recover().map(|_| ()).map_err(Into::into)
 }
 fn acknowledge(value: bool) -> Result<(), ActivationError> {
     if value {
@@ -561,13 +535,115 @@ fn acknowledge(value: bool) -> Result<(), ActivationError> {
     }
 }
 
-/// Plans the `settings.json` overlay; adds a change only when the bytes differ.
+struct FilePlan {
+    files: Vec<ManagedFile>,
+    changes: Vec<FileChange>,
+    sources: BTreeMap<String, usize>,
+}
+
+/// Diffs the desired files against the managed files and the current bytes.
+fn plan_files(
+    transactions: &FileTransactions,
+    mut desired: DesiredFiles,
+    mut old: BTreeMap<String, ManagedFile>,
+    archives: &mut Archives,
+    id: &str,
+    view: &mut ActivationView,
+    label: impl Fn(&TargetFile) -> Result<String, ActivationError>,
+) -> Result<FilePlan, ActivationError> {
+    let names: BTreeSet<_> = desired.keys().chain(old.keys()).cloned().collect();
+    if names.len() > 4095 {
+        return Err(ActivationError::Limit);
+    }
+    let mut files = Vec::new();
+    let mut changes = Vec::new();
+    let mut sources = BTreeMap::new();
+    for name in names {
+        let wanted = desired.remove(&name);
+        let managed = old.remove(&name);
+        let target = wanted
+            .as_ref()
+            .map(|file| file.target.clone())
+            .or_else(|| managed.as_ref().map(|file| file.target.clone()))
+            .ok_or(ActivationError::Unavailable)?;
+        let current = transactions.read(&target)?;
+        charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
+        if let Some(file) = &managed {
+            let expected = archives.side(
+                view.undo_transaction
+                    .as_deref()
+                    .ok_or(ActivationError::Unavailable)?,
+                file.index,
+                false,
+                &target,
+            )?;
+            if expected.is_none() || current != expected {
+                return Err(ActivationError::Conflict);
+            }
+        }
+        if target == TargetFile::Instructions
+            && current
+                .as_ref()
+                .is_some_and(|bytes| has_instruction_sections(bytes))
+        {
+            return Err(ActivationError::Unsupported);
+        }
+        let index = changes.len();
+        let restoring = wanted.is_none();
+        let replacement = if let Some(wanted) = wanted {
+            sources.insert(name, index);
+            let baseline = managed.map(|file| file.baseline).unwrap_or(Location {
+                record: id.to_owned(),
+                index,
+            });
+            files.push(ManagedFile {
+                target: target.clone(),
+                baseline,
+                index,
+            });
+            Some(wanted.bytes)
+        } else {
+            let baseline = managed.ok_or(ActivationError::Unavailable)?.baseline;
+            archives.side(&baseline.record, baseline.index, true, &target)?
+        };
+        if current != replacement {
+            let action = if restoring {
+                if replacement.is_some() {
+                    "restore"
+                } else {
+                    "remove"
+                }
+            } else if current.is_none() {
+                "create"
+            } else {
+                "replace"
+            };
+            view.changes.push(ChangeSummary {
+                target: label(&target)?,
+                action,
+            });
+        }
+        changes.push(FileChange {
+            target,
+            expected: current,
+            replacement,
+        });
+    }
+    Ok(FilePlan {
+        files,
+        changes,
+        sources,
+    })
+}
+
+/// Plans the settings overlay; adds a change only when the bytes differ.
 fn plan_settings(
     transactions: &FileTransactions,
     document: &ProfileDocument,
     owned: Option<&SettingsOwnership>,
     view: &mut ActivationView,
     changes: &mut Vec<FileChange>,
+    label: &str,
 ) -> Result<Option<SettingsOwnership>, ActivationError> {
     let wanted = settings_overlay::desired(document.settings_table())
         .map_err(|_| ActivationError::SettingsKey)?;
@@ -585,7 +661,7 @@ fn plan_settings(
     view.settings = outcome.rows;
     if outcome.bytes != current {
         view.changes.push(ChangeSummary {
-            target: "~/.claude/settings.json".into(),
+            target: label.into(),
             action: match (&current, &outcome.bytes) {
                 (None, _) => "create",
                 (_, None) => "remove",
@@ -648,12 +724,10 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
 fn desired_files(
     document: &ProfileDocument,
     seiri: &Path,
+    scope: Scope,
 ) -> Result<DesiredFiles, ActivationError> {
     let profile = document.summary();
-    if profile.scope != Scope::Global
-        || profile.targets != [AgentId::Claude]
-        || document.has_tool_rules()
-    {
+    if profile.scope != scope || profile.targets != [AgentId::Claude] || document.has_tool_rules() {
         return Err(ActivationError::Unsupported);
     }
     if profile.skills.len()
@@ -951,19 +1025,7 @@ mod cache_tests {
     use super::*;
     fn draft() -> Draft {
         Draft {
-            view: ActivationView {
-                active_profile: None,
-                undo_transaction: None,
-                recovery_required: false,
-                mcp_release: false,
-                blockers: vec![],
-                changes: vec![],
-                settings: vec![],
-                mcp: vec![],
-                managed_files: 0,
-                running_sessions: 0,
-                sessions_unverified: false,
-            },
+            view: ActivationView::empty(),
             plan: Some(PreparedActivation {
                 profile: "test".into(),
                 profile_source: String::new(),
@@ -973,6 +1035,7 @@ mod cache_tests {
                 links: BTreeMap::new(),
                 mcp: BTreeMap::new(),
                 vault: Arc::new(NativeSecretStore),
+                project: None,
             }),
         }
     }

@@ -14,6 +14,7 @@ pub mod profile_store;
 pub mod profiles;
 pub mod project_store;
 mod safe_fs;
+mod secret_scan;
 pub mod session_detect;
 pub mod settings_overlay;
 mod skill_link;

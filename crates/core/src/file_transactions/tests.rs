@@ -31,7 +31,12 @@ impl Fixture {
     fn pending(&self, id: &str) {
         self.file(
             "seiri/activation-pending.json",
-            serde_json::to_vec(&Pending { id: id.into() }).unwrap(),
+            serde_json::to_vec(&Pending {
+                id: id.into(),
+                project: None,
+                identity: None,
+            })
+            .unwrap(),
         );
     }
     fn change(&self, name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> FileChange {
@@ -496,6 +501,8 @@ fn pending_publication_interruption_keeps_a_single_link_and_recovers() {
     let store = f.store();
     let pointer = serde_json::to_vec(&Pending {
         id: record.id.clone(),
+        project: None,
+        identity: None,
     })
     .unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| atomic_file_with(

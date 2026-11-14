@@ -311,3 +311,26 @@ fn rejects_junctions_without_admin_rights() {
     );
     assert!(fs::read_dir(target).unwrap().next().is_none());
 }
+
+/// The first-run screen creates this profile; the UI constant must pass the
+/// real name validator (mocked IPC tests cannot catch a mismatch).
+#[test]
+fn first_run_profile_name_is_accepted_by_the_real_store() {
+    let source = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/src/lib/first-run.ts"),
+    )
+    .unwrap();
+    let name = source
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("export const standardProfile = \"")?
+                .strip_suffix("\";")
+        })
+        .expect("standardProfile constant");
+    let fixture = Fixture::new();
+    assert_eq!(fixture.store().create(name).unwrap().name, name);
+    assert!(matches!(
+        fixture.store().create("Standard"),
+        Err(StoreError::InvalidName)
+    ));
+}

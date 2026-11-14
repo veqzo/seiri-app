@@ -117,6 +117,13 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/mcp/codex.rs",
+    {
+      reason: "SecretReader::read reads the OS keyring, not a file",
+      allow: [PATH_READ],
+    },
+  ],
+  [
     "apps/desktop/src-tauri/src/activation_smoke.rs",
     {
       reason: "FileTransactions::open uses safe_fs",

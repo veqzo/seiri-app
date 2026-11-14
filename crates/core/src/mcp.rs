@@ -15,6 +15,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod codex;
+pub use codex::CodexResolveError;
+
 pub const MAX_SECRET_BYTES: usize = 2048;
 pub const MAX_RESOLVED_BYTES: usize = 16 * 1024;
 const MAX_SERVERS: usize = 128;

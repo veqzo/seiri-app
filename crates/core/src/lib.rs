@@ -4,6 +4,7 @@ pub mod activation;
 pub mod activation_apply;
 pub mod adapters;
 pub mod backup_crypto;
+pub mod codex_toml;
 pub mod doctor;
 pub mod file_transactions;
 pub mod first_run;

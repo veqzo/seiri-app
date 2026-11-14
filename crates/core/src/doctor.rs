@@ -31,6 +31,7 @@ pub enum Rule {
     ConfigRoot,
     BrokenLink,
     Inventory,
+    LooseSkillFile,
     FrontMatter,
     DuplicateName,
     LargeInstructions,
@@ -107,6 +108,13 @@ fn check_files(claude: &Path, inventory: &Inventory, report: &mut Report) {
                     vec![location.clone()],
                 ),
             }
+        } else if issue.kind == IssueKind::LooseSkillFile {
+            report.push(
+                Severity::Info,
+                Rule::LooseSkillFile,
+                &location,
+                vec![location.clone()],
+            );
         } else {
             report.push(
                 Severity::Warning,

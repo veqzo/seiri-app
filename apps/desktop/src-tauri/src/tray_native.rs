@@ -5,12 +5,16 @@ use crate::profiles::{run, ProfileState};
 use crate::tray::{self, Entry, Event, Inputs, Navigation, Target};
 use seiri_core::{activation_apply, session_detect, token_estimate};
 use tauri::{
+    image::Image,
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
 
 const TRAY_ID: &str = "main";
+/// The same artwork as the app icon. It does not depend on the window icon
+/// that the build embeds, so the tray always has an image.
+const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 struct Snapshot {
     profiles: Vec<String>,
@@ -19,10 +23,39 @@ struct Snapshot {
     sessions: session_detect::SessionScan,
 }
 
+/// Black glyph on a transparent background: the light parts of the app icon
+/// become opaque, the dark tile and the corners become transparent. macOS
+/// tints a template image for the light and dark menu bar.
+fn template_rgba(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|pixel| {
+            let [red, green, blue, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]].map(u32::from);
+            let light = (red * 299 + green * 587 + blue * 114) / 1000;
+            [0, 0, 0, (light * alpha / 255) as u8]
+        })
+        .collect()
+}
+
+fn tray_icon(app: &AppHandle) -> Option<Image<'static>> {
+    let embedded = Image::from_bytes(ICON_PNG).ok();
+    if cfg!(target_os = "macos") {
+        let image = embedded?;
+        return Some(Image::new_owned(
+            template_rgba(image.rgba()),
+            image.width(),
+            image.height(),
+        ));
+    }
+    // Windows: the colored icon stays readable on a light and a dark taskbar.
+    app.default_window_icon()
+        .map(|icon| icon.clone().to_owned())
+        .or(embedded)
+}
+
 /// Creates the tray with a placeholder menu, then fills it. A tray that cannot be
 /// created leaves the app fully usable without it.
 pub fn install(app: &AppHandle) {
-    let Some(icon) = app.default_window_icon().cloned() else {
+    let Some(icon) = tray_icon(app) else {
         return;
     };
     let placeholder = build_menu(
@@ -39,6 +72,7 @@ pub fn install(app: &AppHandle) {
         .icon(icon)
         .tooltip("Seiri")
         .menu(&menu)
+        .icon_as_template(cfg!(target_os = "macos"))
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| handle(app, event.id().as_ref()))
         .build(app);
@@ -171,5 +205,39 @@ fn show_main(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_embedded_icon_decodes() {
+        let image = Image::from_bytes(ICON_PNG).expect("icons/icon.png decodes");
+        assert_eq!((image.width(), image.height()), (512, 512));
+        assert_eq!(image.rgba().len(), 512 * 512 * 4);
+    }
+
+    #[test]
+    fn the_template_keeps_the_light_glyph_and_drops_the_dark_tile() {
+        let glyph = [255, 255, 255, 255];
+        let tile = [23, 24, 27, 255];
+        let corner = [0, 0, 0, 0];
+        let out = template_rgba(&[glyph, tile, corner].concat());
+        assert_eq!(out[..3], [0, 0, 0]);
+        assert_eq!(out[3], 255);
+        assert!(out[7] < 30);
+        assert_eq!(out[11], 0);
+    }
+
+    #[test]
+    fn the_template_of_the_app_icon_has_visible_and_transparent_pixels() {
+        let image = Image::from_bytes(ICON_PNG).unwrap();
+        let out = template_rgba(image.rgba());
+        let opaque = out.chunks_exact(4).filter(|p| p[3] > 200).count();
+        let clear = out.chunks_exact(4).filter(|p| p[3] < 30).count();
+        assert!(opaque > 5_000, "glyph pixels: {opaque}");
+        assert!(clear > opaque, "background pixels: {clear}");
     }
 }

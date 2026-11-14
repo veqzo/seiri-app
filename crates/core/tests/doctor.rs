@@ -175,7 +175,11 @@ fn a_loose_license_file_in_skills_is_a_hint_not_a_warning() {
         rules(&report),
         vec![
             (Severity::Info, Rule::LooseSkillFile, "skills/LICENSE.md"),
-            (Severity::Info, Rule::LooseSkillFile, "skills/credentials.md"),
+            (
+                Severity::Info,
+                Rule::LooseSkillFile,
+                "skills/credentials.md"
+            ),
         ]
     );
     assert_eq!(report.files_read, 0);

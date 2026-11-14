@@ -47,7 +47,7 @@ const input = (page: Page) => palette(page).getByRole("combobox");
 
 test("Ctrl+K opens the palette with groups in order and four entries per group", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeVisible();
   await expect(input(page)).toBeFocused();
   await expect(palette(page).getByRole("group")).toHaveCount(5);
@@ -63,7 +63,7 @@ test("Ctrl+K opens the palette with groups in order and four entries per group",
 
 test("a query shows every match and highlights the matching part", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("KTOR");
   await expect(palette(page).getByRole("option")).toHaveCount(2);
   const marks = palette(page).locator("mark");
@@ -76,13 +76,13 @@ test("a query shows every match and highlights the matching part", async ({ page
 
 test("arrow keys and Enter open a profile and a library item", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("zeta");
   await page.keyboard.press("Enter");
   await expect(palette(page)).toBeHidden();
   await expect(page.getByRole("heading", { name: "zeta" })).toBeVisible();
 
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("a");
   const active = await input(page).getAttribute("aria-activedescendant");
   await page.keyboard.press("ArrowDown");
@@ -98,11 +98,11 @@ test("arrow keys and Enter open a profile and a library item", async ({ page }) 
 
 test("the Doctor action opens Doctor and clicking an MCP row opens the library item", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("doctor");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: /^Doctor/ }).first()).toHaveAttribute("aria-current", "page");
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await palette(page).getByRole("option", { name: /github/ }).click();
   await expect(page.getByRole("heading", { name: "github" })).toBeVisible();
 });
@@ -111,7 +111,7 @@ test("Esc closes the palette and returns focus", async ({ page }) => {
   await desktop(page);
   const opener = page.getByRole("button", { name: /^Library/ }).first();
   await opener.focus();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(palette(page)).toBeHidden();
@@ -120,7 +120,7 @@ test("Esc closes the palette and returns focus", async ({ page }) => {
 
 test("no match shows the query as text and an empty state", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("<img src=x onerror=window.xss=1>");
   await expect(palette(page).getByRole("status")).toContainText("No matches for “<img src=x onerror=window.xss=1>”");
   await expect(palette(page).getByRole("option")).toHaveCount(0);
@@ -132,7 +132,7 @@ test("opening and typing make no IPC call", async ({ page }) => {
   await desktop(page);
   await expect.poll(() => calls(page)).toBeGreaterThan(0);
   const before = await calls(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).pressSequentially("ktor");
   await page.keyboard.press("Escape");
   expect(await calls(page)).toBe(before);
@@ -142,7 +142,7 @@ test("the palette does not open during an activation preview or a profile form",
   await desktop(page);
   await page.getByRole("button", { name: "Preview activation" }).click();
   await expect(page.getByRole("heading", { name: "Activation preview" })).toBeVisible();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeHidden();
   await expect(page.getByRole("heading", { name: "Activation preview" })).toBeVisible();
   await page.getByRole("button", { name: /^Close|^Back|^Cancel/ }).first().click();
@@ -150,14 +150,14 @@ test("the palette does not open during an activation preview or a profile form",
 
   await page.getByRole("button", { name: "New profile" }).click();
   await page.getByLabel("Name").fill("draft");
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeHidden();
   await expect(page.getByLabel("Name")).toHaveValue("draft");
 });
 
 test("the new-profile action opens the form", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("create");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "New profile", level: 2 })).toBeVisible();
@@ -165,7 +165,7 @@ test("the new-profile action opens the form", async ({ page }) => {
 
 test("the palette has no accessibility violations", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeVisible();
   const result = await new AxeBuilder({ page }).analyze();
   expect(result.violations).toEqual([]);
@@ -178,12 +178,12 @@ const nav = (page: Page, name: RegExp) => page.getByRole("button", { name }).fir
 
 test("the new-profile request is one-shot and the palette stays closed while its form is open", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("create");
   await page.keyboard.press("Enter");
   const form = page.getByRole("heading", { name: "New profile", level: 2 });
   await expect(form).toBeVisible();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeHidden();
   await page.getByRole("button", { name: "Cancel" }).click();
   await nav(page, /^Doctor/);
@@ -195,7 +195,7 @@ test("the new-profile request is one-shot and the palette stays closed while its
 test("a tray preview request is one-shot", async ({ page }) => {
   await desktop(page, { kind: "profile", name: "docs" });
   await expect(page.getByRole("heading", { name: "Activation preview" })).toBeVisible();
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await expect(palette(page)).toBeHidden();
   await page.getByRole("button", { name: "Close preview" }).click();
   await nav(page, /^Doctor/);
@@ -205,7 +205,7 @@ test("a tray preview request is one-shot", async ({ page }) => {
 
 test("a palette library selection is one-shot", async ({ page }) => {
   await desktop(page);
-  await page.keyboard.press("Control+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await input(page).fill("gamma");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "gamma" })).toBeVisible();

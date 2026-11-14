@@ -193,6 +193,7 @@ export function ActivationPreview({ name, project, onClose }: { name: string; pr
   }
 
   const activation = result?.activation;
+  const rows = result?.rows ?? [];
   const canApply = !!activation?.token && activation.blockers.length === 0 && !activation.recoveryRequired;
   const busy = loading || !!operation;
 
@@ -214,21 +215,21 @@ export function ActivationPreview({ name, project, onClose }: { name: string; pr
         </div>
       </div>
       <p className="profile-notice">{project ? `Compare selected files with the Claude Code files in ${project.name}.` : "Compare selected files with your global Claude Code setup."} This preview changes no files.</p>
-      <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? `${result.rows.length} selected ${result.rows.length === 1 ? "item" : "items"} reviewed.` : "")}</p>
+      <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? (project ? "Project plan reviewed." : `${rows.length} selected ${rows.length === 1 ? "item" : "items"} reviewed.`) : "")}</p>
       {actionFeedback && <p role="status" className="activation-success">{actionFeedback}</p>}
       {actionError && <div role="alert" className="profile-error"><p>{actionError}</p><Button variant="outline" disabled={busy} onClick={refresh}>Refresh to retry</Button></div>}
       {error && <div role="alert" className="profile-error"><p>{error}</p><Button variant="outline" onClick={refresh}>Retry preview</Button></div>}
       {error && result && <p className="profile-notice">Refresh failed. Showing the previous result. Retry to check the current files.</p>}
       {result && <>
-        {result.rows.length === 0 ? <p className="profile-notice">No library items selected. Close this preview and use Edit contents to select items.</p> :
+        {rows.length === 0 ? (project ? null : <p className="profile-notice">No library items selected. Close this preview and use Edit contents to select items.</p>) :
           <ul className="activation-rows" aria-label="Selected file comparisons">
-            {result.rows.map((row) => <li key={`${row.kind}:${row.name}`}>
+            {rows.map((row) => <li key={`${row.kind}:${row.name}`}>
               <div className="activation-row-heading"><span className="library-name" title={row.name}>{row.name}</span><span className={`activation-status activation-${row.status}`}>{labels[row.status]}</span></div>
               <p className="activation-target">{row.target}</p>
               {row.reason && <p className="activation-reason">{reasons[row.reason]}</p>}
             </li>)}
           </ul>}
-        {result.toolRulesDeferred && <p className="profile-notice">MCP tool rules are not compared yet.</p>}
+        {result.toolRulesDeferred === true && <p className="profile-notice">MCP tool rules are not compared yet.</p>}
         {activation ? <section className="activation-plan" aria-label="File activation">
           <h3>Claude Code files</h3>
           <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new Claude Code sessions.</p>

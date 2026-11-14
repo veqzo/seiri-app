@@ -281,6 +281,30 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == needle.as_bytes())
 }
 
+/// The UI reads `rows`, `toolRulesDeferred` and `activation.*` from the preview;
+/// a flat plan view made the preview crash the window.
+#[test]
+fn the_project_preview_has_the_shape_the_ui_reads() {
+    let f = Fixture::new();
+    f.library(&f.original());
+    let view = activation_apply::PlanCache::default()
+        .replace(f.draft("a"))
+        .unwrap();
+    let json = serde_json::to_value(activation_apply::ProjectPreview::new("a", view)).unwrap();
+    assert_eq!(json["profile"], "a");
+    assert_eq!(json["rows"], json!([]));
+    assert_eq!(json["toolRulesDeferred"], false);
+    let activation = &json["activation"];
+    for list in ["blockers", "changes", "settings", "mcp", "shadowing"] {
+        assert!(activation[list].is_array(), "{list}");
+    }
+    for field in ["token", "activeProfile", "undoTransaction"] {
+        assert!(activation.get(field).is_some(), "{field}");
+    }
+    assert!(activation["recoveryRequired"].is_boolean());
+    assert!(activation["runningSessions"].is_number());
+}
+
 #[cfg(not(windows))]
 #[test]
 fn other_systems_block_project_mcp_servers() {

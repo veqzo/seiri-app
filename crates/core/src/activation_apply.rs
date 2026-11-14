@@ -109,6 +109,27 @@ pub struct PreparedView {
     pub view: ActivationView,
     pub token: Option<String>,
 }
+/// The project preview has the shape of the global one (`profile`, `rows`,
+/// `toolRulesDeferred`, `activation`) so that one view renders both. Project
+/// plans have no per-file comparison rows; the plan carries every change.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPreview {
+    pub profile: String,
+    pub rows: Vec<crate::activation::PreviewRow>,
+    pub tool_rules_deferred: bool,
+    pub activation: PreparedView,
+}
+impl ProjectPreview {
+    pub fn new(profile: &str, activation: PreparedView) -> Self {
+        Self {
+            profile: profile.into(),
+            rows: Vec::new(),
+            tool_rules_deferred: false,
+            activation,
+        }
+    }
+}
 impl PlanCache {
     pub fn invalidate(&mut self) {
         self.cached = None;

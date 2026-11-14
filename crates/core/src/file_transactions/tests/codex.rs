@@ -28,6 +28,539 @@ fn pointer(f: &Fixture, pending: &Pending) {
 }
 
 #[test]
+fn profile_roots_must_exist_and_not_overlap() {
+    let f = Fixture::new();
+    let seiri = f.0.join("seiri");
+    let codex = f.0.join("codex");
+    let agents = f.0.join("agents-root");
+    let claude = f.0.join("claude");
+    let home = f.0.join("home");
+    for path in [&codex, &agents, &claude, &home] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let captured = CodexProfileRoots::capture(&seiri, &codex, &agents, &claude, &home).unwrap();
+    assert!(captured.recheck().is_ok());
+    fs::create_dir(agents.join("skills")).unwrap();
+    assert!(matches!(
+        captured.recheck(),
+        Err(TransactionError::Conflict)
+    ));
+    fs::remove_dir(agents.join("skills")).unwrap();
+    let captured = CodexProfileRoots::capture(&seiri, &codex, &agents, &claude, &home)
+        .unwrap()
+        .create_skills_for_profile()
+        .unwrap();
+    assert!(captured.recheck().is_ok());
+    fs::rename(agents.join("skills"), agents.join("old-skills")).unwrap();
+    fs::create_dir(agents.join("skills")).unwrap();
+    assert!(matches!(
+        captured.recheck(),
+        Err(TransactionError::Conflict)
+    ));
+    let captured = CodexProfileRoots::capture(&seiri, &codex, &agents, &claude, &home).unwrap();
+    assert!(CodexProfileRoots::capture(&seiri, &codex, &codex, &claude, &home).is_err());
+    let nested = codex.join("nested");
+    fs::create_dir(&nested).unwrap();
+    assert!(CodexProfileRoots::capture(&seiri, &codex, &nested, &claude, &home).is_err());
+    assert!(
+        CodexProfileRoots::capture(&seiri, &codex, &f.0.join("missing"), &claude, &home).is_err()
+    );
+    assert!(CodexProfileRoots::capture(&seiri, &codex, &home, &claude, &home).is_err());
+    assert!(
+        CodexProfileRoots::capture(&seiri, Path::new("relative"), &agents, &claude, &home).is_err()
+    );
+    #[cfg(unix)]
+    {
+        let linked = f.0.join("linked-agents");
+        std::os::unix::fs::symlink(&agents, &linked).unwrap();
+        assert!(CodexProfileRoots::capture(&seiri, &codex, &linked, &claude, &home).is_err());
+    }
+    fs::rename(&agents, f.0.join("original-agents")).unwrap();
+    fs::create_dir(&agents).unwrap();
+    assert!(matches!(
+        captured.recheck(),
+        Err(TransactionError::Conflict)
+    ));
+}
+
+#[test]
+fn profile_scope_binds_skills_identity_in_journal_and_rejects_replacement() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let vault = Arc::new(KeyVault::default());
+    let store = FileTransactions::open_codex_profile_with_keys(roots, vault.clone()).unwrap();
+    let record = store.apply(vec![change(None, Some(b"after"))]).unwrap();
+    let manifest_path = f.record_path(&record.id).join("manifest.json");
+    let original = fs::read(&manifest_path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert!(manifest["skill_root"]["skills"].is_null());
+    assert!(manifest["skill_root"]["agents"].is_array());
+    manifest["skill_root"]
+        .as_object_mut()
+        .unwrap()
+        .remove("skills");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(matches!(
+        store.undo(&record.id),
+        Err(TransactionError::Invalid)
+    ));
+    fs::write(&manifest_path, original).unwrap();
+    fs::create_dir(f.0.join("agents-root/skills")).unwrap();
+    assert!(matches!(
+        store.undo(&record.id),
+        Err(TransactionError::Conflict)
+    ));
+    assert_eq!(f.bytes("codex/config.toml"), b"after");
+}
+
+#[test]
+fn profile_pending_pointer_accepts_maximum_root_identities() {
+    let f = Fixture::new();
+    let store = store(&f, Arc::new(KeyVault::default()));
+    let pointer = Pending {
+        agent: Some(TransactionAgent::Codex),
+        project: None,
+        identity: Some((u64::MAX, u64::MAX)),
+        skill_root: Some(crate::file_transactions::codex::SkillRootBinding {
+            agents: (u64::MAX, u64::MAX),
+            skills: Some((u64::MAX, u64::MAX)),
+        }),
+        id: format!("{}-{}-{}", "1".repeat(26), "2".repeat(26), "3".repeat(26)),
+    };
+    let bytes = serde_json::to_vec(&pointer).unwrap();
+    assert!(bytes.len() > 256 && bytes.len() <= 512);
+    f.file("seiri/activation-pending.json", bytes);
+    assert!(store.pending().unwrap().is_some());
+}
+
+#[test]
+fn profile_plaintext_targets_are_scoped_and_undo_together() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root/skills", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let store =
+        FileTransactions::open_codex_profile_with_keys(roots, Arc::new(KeyVault::default()))
+            .unwrap();
+    let changes = vec![
+        FileChange {
+            target: TargetFile::CodexInstructions,
+            expected: None,
+            replacement: Some(b"instructions".to_vec()),
+        },
+        FileChange {
+            target: TargetFile::CodexSkill {
+                name: "skill".into(),
+                components: vec!["SKILL.md".into()],
+            },
+            expected: None,
+            replacement: Some(b"skill".to_vec()),
+        },
+        FileChange {
+            target: TargetFile::CodexState,
+            expected: None,
+            replacement: Some(b"state".to_vec()),
+        },
+        change(None, Some(b"config")),
+    ];
+    let record = store.apply(changes).unwrap();
+    assert_eq!(f.bytes("codex/AGENTS.md"), b"instructions");
+    assert_eq!(f.bytes("agents-root/skills/skill/SKILL.md"), b"skill");
+    assert_eq!(f.bytes("seiri/codex-activation-state.json"), b"state");
+    store.undo(&record.id).unwrap();
+    assert!(!f.0.join("codex/AGENTS.md").exists());
+    assert!(!f.0.join("agents-root/skills/skill/SKILL.md").exists());
+    assert!(!f.0.join("seiri/codex-activation-state.json").exists());
+}
+
+#[test]
+fn profile_skill_link_uses_snapshot_and_rejects_foreign_entry() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root/skills", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let store =
+        FileTransactions::open_codex_profile_with_keys(roots, Arc::new(KeyVault::default()))
+            .unwrap();
+    let id = unique_id();
+    store
+        .write_snapshot(
+            &id,
+            "skill",
+            &[(vec!["SKILL.md".into()], b"skill".to_vec())],
+        )
+        .unwrap();
+    let target = TargetFile::CodexSkillLink {
+        name: "skill".into(),
+    };
+    let record = store
+        .apply(vec![FileChange {
+            target: target.clone(),
+            expected: None,
+            replacement: Some(id.as_bytes().to_vec()),
+        }])
+        .unwrap();
+    assert_eq!(store.read(&target).unwrap(), Some(id.as_bytes().to_vec()));
+    store.undo(&record.id).unwrap();
+    fs::create_dir(f.0.join("agents-root/skills/skill")).unwrap();
+    assert!(matches!(
+        store.read(&target),
+        Err(TransactionError::Conflict)
+    ));
+}
+
+#[test]
+fn lost_key_release_rolls_back_profile_plaintext_without_reading_config() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    f.file("codex/config.toml", "before");
+    f.file("codex/AGENTS.md", "old");
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let vault = Arc::new(KeyVault::default());
+    let store = FileTransactions::open_codex_profile_with_keys(roots, vault.clone()).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = store.apply_with(
+            vec![
+                change(Some(b"before"), Some(b"after")),
+                FileChange {
+                    target: TargetFile::CodexInstructions,
+                    expected: Some(b"old".to_vec()),
+                    replacement: Some(b"new".to_vec()),
+                },
+                FileChange {
+                    target: TargetFile::CodexState,
+                    expected: None,
+                    replacement: Some(b"state".to_vec()),
+                },
+            ],
+            |index| {
+                if index == 2 {
+                    panic!("synthetic interruption");
+                }
+                Ok(())
+            },
+        );
+    }))
+    .is_err());
+    *vault.0.lock().unwrap() = None;
+    store.release_codex_pending(true).unwrap();
+    assert_eq!(f.bytes("codex/AGENTS.md"), b"old");
+    assert_eq!(f.bytes("codex/config.toml"), b"after");
+    assert!(!f.0.join("seiri/codex-activation-state.json").exists());
+    store.release_codex_pending(true).unwrap();
+}
+
+#[test]
+fn interrupted_profile_transaction_recovers_all_targets() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    f.file("codex/config.toml", "before");
+    f.file("codex/AGENTS.md", "old");
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let vault = Arc::new(KeyVault::default());
+    let store = FileTransactions::open_codex_profile_with_keys(roots, vault.clone()).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = store.apply_with(
+            vec![
+                change(Some(b"before"), Some(b"after")),
+                FileChange {
+                    target: TargetFile::CodexInstructions,
+                    expected: Some(b"old".to_vec()),
+                    replacement: Some(b"new".to_vec()),
+                },
+                FileChange {
+                    target: TargetFile::CodexState,
+                    expected: None,
+                    replacement: Some(b"state".to_vec()),
+                },
+            ],
+            |index| {
+                if index == 2 {
+                    panic!("synthetic interruption");
+                }
+                Ok(())
+            },
+        );
+    }))
+    .is_err());
+    let capture = || {
+        CodexProfileRoots::capture(
+            &f.0.join("seiri"),
+            &f.0.join("codex"),
+            &f.0.join("agents-root"),
+            &f.0.join("claude"),
+            &f.0.join("home"),
+        )
+        .unwrap()
+    };
+    assert!(
+        crate::activation_apply::recover_codex_with_vault(capture(), false, vault.clone()).is_err()
+    );
+    assert_eq!(f.bytes("codex/config.toml"), b"after");
+    crate::activation_apply::recover_codex_with_vault(capture(), true, vault).unwrap();
+    assert_eq!(f.bytes("codex/config.toml"), b"before");
+    assert_eq!(f.bytes("codex/AGENTS.md"), b"old");
+    assert!(!f.0.join("seiri/codex-activation-state.json").exists());
+}
+
+#[test]
+fn coordinated_release_clears_codex_ownership_even_if_home_moved() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let vault = Arc::new(KeyVault::default());
+    let store = FileTransactions::open_codex_profile_with_keys(roots, vault.clone()).unwrap();
+    let id = unique_id();
+    let state = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "agent": "codex", "profile": "profile", "transaction": id,
+        "codex_identity": store.scope_identity().unwrap(), "skill_root": store.skill_root_binding().unwrap(),
+        "files": [], "mcp": { "block": {"record": id, "index": 0}, "offset": 0, "length": 1, "names": ["server"], "original_absent": true }
+    })).unwrap();
+    store
+        .apply_named(
+            id,
+            vec![
+                change(None, Some(b"config")),
+                FileChange {
+                    target: TargetFile::CodexState,
+                    expected: None,
+                    replacement: Some(state),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("home"),
+        true,
+        vault.clone()
+    )
+    .is_err());
+    *vault.0.lock().unwrap() = None;
+    fs::rename(f.0.join("codex"), f.0.join("moved-codex")).unwrap();
+    crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("home"),
+        true,
+        vault.clone(),
+    )
+    .unwrap();
+    let released: serde_json::Value =
+        serde_json::from_slice(&f.bytes("seiri/codex-activation-state.json")).unwrap();
+    assert!(released["mcp"].is_null());
+    assert_eq!(f.bytes("moved-codex/config.toml"), b"config");
+    assert!(!f.0.join("seiri/backup-key-in-use").exists());
+    crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("home"),
+        true,
+        vault,
+    )
+    .unwrap();
+}
+
+#[test]
+fn coordinated_release_rejects_unverified_codex_state_and_keeps_key_marker() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    f.file("seiri/backup-key-in-use", "1");
+    f.file("seiri/codex-activation-state.json", "{}");
+    f.file("codex/config.toml", "unchanged");
+    let result = crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("home"),
+        true,
+        Arc::new(KeyVault::default()),
+    );
+    assert!(result.is_err());
+    assert_eq!(f.bytes("seiri/backup-key-in-use"), b"1");
+    assert_eq!(f.bytes("seiri/codex-activation-state.json"), b"{}");
+    assert_eq!(f.bytes("codex/config.toml"), b"unchanged");
+}
+
+#[test]
+#[cfg(unix)]
+fn skill_copy_uses_verified_directory_handle_after_path_swap() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root/skills", "claude", "home", "outside"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let store =
+        FileTransactions::open_codex_profile_with_keys(roots, Arc::new(KeyVault::default()))
+            .unwrap();
+    let target = TargetFile::CodexSkill {
+        name: "demo".into(),
+        components: vec!["SKILL.md".into()],
+    };
+    let (root, relative) = store.codex_location(&target).unwrap().unwrap();
+    fs::rename(
+        f.0.join("agents-root/skills"),
+        f.0.join("agents-root/old-skills"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(f.0.join("outside"), f.0.join("agents-root/skills")).unwrap();
+    assert!(store.codex_location(&target).is_err());
+    let parent = child(&root, "demo", true).unwrap();
+    publish(&parent, "SKILL.md", b"safe").unwrap();
+    assert_eq!(f.bytes("agents-root/old-skills/demo/SKILL.md"), b"safe");
+    assert!(!f.0.join("outside/demo").exists());
+    assert_eq!(relative, Path::new("demo/SKILL.md"));
+}
+
+#[test]
+fn interrupted_state_only_release_is_rolled_back() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    f.file("seiri/codex-activation-state.json", "before");
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let store =
+        FileTransactions::open_codex_profile_with_keys(roots, Arc::new(KeyVault::default()))
+            .unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _lock = store.lock().unwrap();
+        let _ = store.apply_locked(
+            unique_id(),
+            vec![FileChange {
+                target: TargetFile::CodexState,
+                expected: Some(b"before".to_vec()),
+                replacement: Some(b"after".to_vec()),
+            }],
+            true,
+            |_| panic!("synthetic interruption"),
+        );
+    }))
+    .is_err());
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
+    assert_eq!(f.bytes("seiri/codex-activation-state.json"), b"before");
+}
+
+#[test]
+fn completed_archive_can_be_read_after_skills_directory_is_created() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    let roots = CodexProfileRoots::capture(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("claude"),
+        &f.0.join("home"),
+    )
+    .unwrap();
+    let vault = Arc::new(KeyVault::default());
+    let before = FileTransactions::open_codex_profile_with_keys(roots, vault).unwrap();
+    let record = before
+        .apply(vec![FileChange {
+            target: TargetFile::CodexInstructions,
+            expected: None,
+            replacement: Some(b"before".to_vec()),
+        }])
+        .unwrap();
+    let after = before.create_codex_skills(None).unwrap();
+    assert_eq!(
+        after
+            .committed_archive(&record.id)
+            .unwrap()
+            .side(0, false, &TargetFile::CodexInstructions)
+            .unwrap(),
+        Some(b"before".to_vec())
+    );
+    assert!(after.undo(&record.id).is_err());
+    fs::rename(
+        f.0.join("agents-root/skills"),
+        f.0.join("agents-root/old-skills"),
+    )
+    .unwrap();
+    fs::create_dir(f.0.join("agents-root/skills")).unwrap();
+    assert!(after.committed_archive(&record.id).is_err());
+}
+
+#[test]
 fn exact_bytes_encrypted_sides_and_scope_bound_undo() {
     let f = Fixture::new();
     let vault = Arc::new(KeyVault::default());

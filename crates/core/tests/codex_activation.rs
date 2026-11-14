@@ -1,0 +1,329 @@
+//! Codex profile fixtures; no real agent configuration or keyring access.
+use seiri_core::{
+    activation_apply::{
+        prepare_codex_with_vault, release_codex_mcp_with_vault, undo_codex_with_vault, SkillMode,
+    },
+    backup_crypto::{BackupKeyError, BackupKeys},
+    file_transactions::CodexProfileRoots,
+    mcp::{
+        McpLibrary, SecretCleanupError, SecretReadError, SecretReader, SecretStore,
+        SecretWriteError,
+    },
+    profile_store::ProfileStore,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct Vault {
+    key: Mutex<Option<[u8; 32]>>,
+    secrets: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+impl SecretReader for Vault {
+    fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, SecretReadError> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .map(Zeroizing::new)
+            .ok_or(SecretReadError)
+    }
+}
+impl SecretStore for &Vault {
+    fn put_new(&mut self, id: &str, bytes: &[u8]) -> Result<(), SecretWriteError> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(id.into(), bytes.to_vec());
+        Ok(())
+    }
+    fn delete(&mut self, id: &str) -> Result<(), SecretCleanupError> {
+        self.secrets.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+impl BackupKeys for Vault {
+    fn backup_key(&self, create: bool) -> Result<Zeroizing<[u8; 32]>, BackupKeyError> {
+        let mut key = self.key.lock().unwrap();
+        if create && key.is_none() {
+            *key = Some([3; 32]);
+        }
+        key.map(Zeroizing::new).ok_or(BackupKeyError)
+    }
+}
+
+#[test]
+fn mcp_undo_preserves_foreign_changes_and_follows_the_undo_chain() {
+    let f = Fixture::new();
+    f.file(
+        "home/.claude.json",
+        r#"{"mcpServers":{"alpha":{"command":"one"},"beta":{"command":"two"}}}"#,
+    );
+    McpLibrary::new(f.root.join("seiri"))
+        .import_claude(&f.root.join("home"), &mut f.vault.as_ref())
+        .unwrap();
+    f.profile("a", "mcp=['alpha']");
+    f.profile("b", "mcp=['beta']");
+    f.file("codex/config.toml", "model = 'old'\n");
+    let a = f.apply("a");
+    let b = f.apply("b");
+    let config = f.root.join("codex/config.toml");
+    let current = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{current}\n# foreign change\n")).unwrap();
+    undo_codex_with_vault(f.roots(), &b, true, f.vault.clone()).unwrap();
+    let after = fs::read_to_string(&config).unwrap();
+    assert!(after.contains("# foreign change"));
+    assert!(after.contains("[mcp_servers.alpha]"));
+    assert!(!after.contains("[mcp_servers.beta]"));
+    undo_codex_with_vault(f.roots(), &a, true, f.vault.clone()).unwrap();
+    let after = fs::read_to_string(&config).unwrap();
+    assert!(after.contains("# foreign change"));
+    assert!(!after.contains("mcp_servers"));
+}
+
+#[test]
+fn conflicting_or_edited_mcp_block_is_reported_and_never_changed() {
+    let f = Fixture::new();
+    f.file(
+        "home/.claude.json",
+        r#"{"mcpServers":{"alpha":{"command":"one"}}}"#,
+    );
+    McpLibrary::new(f.root.join("seiri"))
+        .import_claude(&f.root.join("home"), &mut f.vault.as_ref())
+        .unwrap();
+    f.profile("a", "mcp=['alpha']");
+    f.file(
+        "codex/config.toml",
+        "[mcp_servers.alpha]\ncommand = 'foreign'\n",
+    );
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_none());
+    assert!(draft
+        .view
+        .blockers
+        .iter()
+        .any(|message| message.contains("alpha")));
+    f.file("codex/config.toml", "model = 'fixture'\n");
+    let id = f.apply("a");
+    let config = f.root.join("codex/config.toml");
+    let edited = fs::read_to_string(&config)
+        .unwrap()
+        .replace("command = \"one\"", "command = \"changed\"");
+    fs::write(&config, &edited).unwrap();
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_none());
+    assert!(draft
+        .view
+        .blockers
+        .iter()
+        .any(|message| message.contains("alpha")));
+    assert!(undo_codex_with_vault(f.roots(), &id, true, f.vault.clone()).is_err());
+    assert!(release_codex_mcp_with_vault(f.roots(), false, f.vault.clone()).is_err());
+    release_codex_mcp_with_vault(f.roots(), true, f.vault.clone()).unwrap();
+    release_codex_mcp_with_vault(f.roots(), true, f.vault.clone()).unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), edited);
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_none());
+    assert!(draft
+        .view
+        .blockers
+        .iter()
+        .any(|message| message.contains("alpha")));
+    undo_codex_with_vault(f.roots(), &id, true, f.vault.clone()).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.root.join("codex/config.toml")).unwrap(),
+        edited
+    );
+}
+
+#[test]
+#[cfg(not(windows))]
+fn linked_skills_are_snapshots_and_removed_by_undo() {
+    let f = Fixture::new();
+    f.profile("a", "skills=['sample']");
+    f.file("seiri/library/skills/sample/SKILL.md", "one");
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Link, f.vault.clone());
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    let id = draft.plan.unwrap().apply(&f.store(), true).unwrap().id;
+    let skill = f.root.join("agents/skills/sample");
+    assert!(fs::symlink_metadata(&skill)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    f.file("seiri/library/skills/sample/SKILL.md", "two");
+    assert_eq!(fs::read(skill.join("SKILL.md")).unwrap(), b"one");
+    undo_codex_with_vault(f.roots(), &id, true, f.vault.clone()).unwrap();
+    assert!(!skill.exists());
+}
+struct Fixture {
+    root: PathBuf,
+    vault: Arc<Vault>,
+}
+impl Fixture {
+    fn new() -> Self {
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "seiri-codex-profile-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        for path in ["seiri", "codex", "agents", "claude", "home"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        Self {
+            root,
+            vault: Arc::default(),
+        }
+    }
+    fn file(&self, path: &str, bytes: &str) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fn profile(&self, name: &str, fields: &str) {
+        self.file(
+            &format!("seiri/profiles/{name}.toml"),
+            &format!("name='{name}'\nscope='global'\ntargets=['codex']\n{fields}"),
+        );
+    }
+    fn roots(&self) -> CodexProfileRoots {
+        CodexProfileRoots::capture(
+            &self.root.join("seiri"),
+            &self.root.join("codex"),
+            &self.root.join("agents"),
+            &self.root.join("claude"),
+            &self.root.join("home"),
+        )
+        .unwrap()
+    }
+    fn store(&self) -> ProfileStore {
+        ProfileStore::new(self.root.join("seiri"))
+    }
+    fn apply(&self, name: &str) -> String {
+        let draft = prepare_codex_with_vault(
+            &self.store(),
+            self.roots(),
+            name,
+            SkillMode::Copy,
+            self.vault.clone(),
+        );
+        assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+        draft.plan.unwrap().apply(&self.store(), true).unwrap().id
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn switches_from_instructions_to_skills_and_restores_the_baseline() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.profile("b", "skills=['sample']");
+    f.file("seiri/library/instructions/one.md", "managed");
+    f.file("seiri/library/skills/sample/SKILL.md", "skill");
+    f.file("codex/AGENTS.md", "original");
+    let a = f.apply("a");
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"managed"
+    );
+    let b = f.apply("b");
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(f.root.join("agents/skills/sample/SKILL.md")).unwrap(),
+        b"skill"
+    );
+    undo_codex_with_vault(f.roots(), &b, true, f.vault.clone()).unwrap();
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"managed"
+    );
+    assert!(!f.root.join("agents/skills/sample/SKILL.md").exists());
+    assert!(f.root.join("agents/skills").is_dir());
+    undo_codex_with_vault(f.roots(), &a, true, f.vault.clone()).unwrap();
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn instruction_override_and_large_content_are_preview_warnings() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", &"x".repeat(32_769));
+    f.file("codex/AGENTS.override.md", "foreign");
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_some(), "{:?}", draft.view.blockers);
+    assert!(draft
+        .view
+        .shadowing
+        .iter()
+        .any(|warning| warning.contains("AGENTS.override.md")));
+    assert!(draft
+        .view
+        .shadowing
+        .iter()
+        .any(|warning| warning.contains("32,768")));
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.override.md")).unwrap(),
+        b"foreign"
+    );
+}
+
+#[test]
+fn foreign_skill_and_stale_instruction_block_without_overwriting() {
+    let f = Fixture::new();
+    f.profile("skill", "skills=['sample']");
+    f.file("seiri/library/skills/sample/SKILL.md", "managed");
+    f.file("agents/skills/sample/SKILL.md", "foreign");
+    let draft = prepare_codex_with_vault(
+        &f.store(),
+        f.roots(),
+        "skill",
+        SkillMode::Copy,
+        f.vault.clone(),
+    );
+    assert!(draft.plan.is_none());
+    assert_eq!(
+        fs::read(f.root.join("agents/skills/sample/SKILL.md")).unwrap(),
+        b"foreign"
+    );
+
+    f.profile("instruction", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", "managed");
+    f.apply("instruction");
+    f.file("codex/AGENTS.md", "outside edit");
+    let draft = prepare_codex_with_vault(
+        &f.store(),
+        f.roots(),
+        "instruction",
+        SkillMode::Copy,
+        f.vault.clone(),
+    );
+    assert!(draft.plan.is_none());
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"outside edit"
+    );
+}

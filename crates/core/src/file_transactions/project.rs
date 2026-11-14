@@ -216,6 +216,15 @@ impl FileTransactions {
         if *target == TargetFile::CodexMcpConfig {
             return Err(TransactionError::Invalid);
         }
+        if matches!(
+            target,
+            TargetFile::CodexState
+                | TargetFile::CodexInstructions
+                | TargetFile::CodexSkill { .. }
+                | TargetFile::CodexSkillLink { .. }
+        ) {
+            return self.codex_location(target);
+        }
         let path = target.path()?;
         let Some(scope) = &self.project else {
             let root = if *target == TargetFile::ActivationState {
@@ -241,9 +250,13 @@ impl FileTransactions {
             TargetFile::Agent { .. } | TargetFile::Command { .. } | TargetFile::Skill { .. } => {
                 Ok(self.claude_folder(create)?.map(|dir| (dir, path)))
             }
-            TargetFile::SkillLink { .. } | TargetFile::McpConfig | TargetFile::CodexMcpConfig => {
-                Err(TransactionError::Invalid)
-            }
+            TargetFile::SkillLink { .. }
+            | TargetFile::McpConfig
+            | TargetFile::CodexMcpConfig
+            | TargetFile::CodexState
+            | TargetFile::CodexInstructions
+            | TargetFile::CodexSkill { .. }
+            | TargetFile::CodexSkillLink { .. } => Err(TransactionError::Invalid),
         }
     }
 

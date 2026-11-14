@@ -32,6 +32,7 @@ impl Fixture {
         self.file(
             "seiri/activation-pending.json",
             serde_json::to_vec(&Pending {
+                skill_root: None,
                 agent: None,
                 id: id.into(),
                 project: None,
@@ -501,6 +502,7 @@ fn pending_publication_interruption_keeps_a_single_link_and_recovers() {
     fs::remove_file(f.0.join("claude/commands/new.md")).unwrap();
     let store = f.store();
     let pointer = serde_json::to_vec(&Pending {
+        skill_root: None,
         agent: None,
         id: record.id.clone(),
         project: None,
@@ -855,4 +857,63 @@ fn a_lost_key_never_creates_a_second_key_and_recovery_skips_the_mcp_file() {
     assert!(f.0.join("seiri/backup-key-in-use").exists());
 }
 
+#[test]
+fn legacy_key_release_refuses_any_codex_state_before_touching_other_scopes() {
+    let f = Fixture::new();
+    f.file("seiri/backup-key-in-use", "1");
+    f.file("seiri/codex-activation-state.json", "unreadable state");
+    let vault = Arc::new(KeyVault::default());
+    let store =
+        FileTransactions::open_with_keys(&f.0.join("seiri"), &f.0.join("claude"), vault.clone())
+            .unwrap();
+    assert!(matches!(
+        store.release_mcp_marker(),
+        Err(TransactionError::RecoveryRequired)
+    ));
+    assert!(crate::activation_apply::release_mcp_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        true,
+        vault
+    )
+    .is_err());
+    assert_eq!(f.bytes("seiri/backup-key-in-use"), b"1");
+    assert_eq!(
+        f.bytes("seiri/codex-activation-state.json"),
+        b"unreadable state"
+    );
+}
+
 mod codex;
+
+#[cfg(unix)]
+#[test]
+fn skill_link_operations_keep_the_open_parent_after_path_swap() {
+    let f = Fixture::new();
+    let store = f.store();
+    let id = unique_id();
+    store
+        .write_snapshot(
+            &id,
+            "demo",
+            &[(vec!["SKILL.md".into()], b"fixture".to_vec())],
+        )
+        .unwrap();
+    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
+    fs::create_dir_all(f.0.join("outside")).unwrap();
+    let parent = child(&store.claude, "skills", false).unwrap();
+    fs::rename(f.0.join("claude/skills"), f.0.join("claude/old-skills")).unwrap();
+    std::os::unix::fs::symlink(f.0.join("outside"), f.0.join("claude/skills")).unwrap();
+    store
+        .write_link_at(&parent, "demo", Some(id.as_bytes()), &None)
+        .unwrap();
+    assert!(fs::symlink_metadata(f.0.join("claude/old-skills/demo"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!f.0.join("outside/demo").exists());
+    assert_eq!(
+        store.read_link_at(&parent, "demo").unwrap(),
+        Some(id.into_bytes())
+    );
+}

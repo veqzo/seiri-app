@@ -14,6 +14,7 @@ use crate::{
     safe_fs,
     settings_overlay::{self, SettingRow, SettingsOwnership},
 };
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,14 +22,21 @@ use std::{
     sync::Arc,
 };
 
+mod codex_mcp;
+mod codex_profile;
+mod codex_state;
+mod codex_undo;
 mod mcp;
 mod project;
 mod release;
+pub use codex_profile::{prepare_codex_with_vault, CodexDraft, CodexPlan};
+pub use codex_state::{recover_codex_with_vault, release_codex_mcp_with_vault};
+pub use codex_undo::undo_codex_with_vault;
 pub use project::{
     active_profile, pending_scope, prepare_project, prepare_project_with_vault, release_project,
     undo_project, undo_project_with_vault,
 };
-pub use release::{release_mcp, release_mcp_with_vault};
+pub use release::{release_mcp, release_mcp_coordinated_with_vault, release_mcp_with_vault};
 
 const MAX_READS: usize = 128 * 1024 * 1024;
 const MAX_ARCHIVES: usize = 32;
@@ -39,14 +47,20 @@ pub enum SkillMode {
     Copy,
     Link,
 }
-/// Link on Windows (junction), macOS and Linux (symlink). Claude Code load
-/// checks passed on Windows (2026-11-12), macOS and WSL (2026-11-13; ADR 0024).
-pub const DEFAULT_SKILL_MODE: SkillMode =
-    if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
-        SkillMode::Link
-    } else {
+/// Use links on macOS and Linux; Windows uses copy until junction operations are handle-relative.
+pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(any(target_os = "macos", target_os = "linux")) {
+    SkillMode::Link
+} else {
+    SkillMode::Copy
+};
+
+fn effective_skill_mode(mode: SkillMode, windows: bool) -> SkillMode {
+    if windows {
         SkillMode::Copy
-    };
+    } else {
+        mode
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationError {
@@ -226,7 +240,7 @@ pub struct ChangeSummary {
     pub action: &'static str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Location {
     record: String,
@@ -761,8 +775,26 @@ fn desired_files(
     seiri: &Path,
     scope: Scope,
 ) -> Result<DesiredFiles, ActivationError> {
+    desired_agent_files(document, seiri, scope, AgentId::Claude)
+}
+
+fn desired_agent_files(
+    document: &ProfileDocument,
+    seiri: &Path,
+    scope: Scope,
+    agent: AgentId,
+) -> Result<DesiredFiles, ActivationError> {
     let profile = document.summary();
-    if profile.scope != scope || profile.targets != [AgentId::Claude] || document.has_tool_rules() {
+    if profile.scope != scope || profile.targets != [agent] || document.has_tool_rules() {
+        return Err(ActivationError::Unsupported);
+    }
+    if agent == AgentId::Codex
+        && (!profile.agents.is_empty()
+            || !profile.commands.is_empty()
+            || document
+                .settings_table()
+                .is_some_and(|table| !table.is_empty()))
+    {
         return Err(ActivationError::Unsupported);
     }
     if profile.skills.len()
@@ -803,6 +835,17 @@ fn desired_files(
                     continue;
                 };
                 let target = match kind {
+                    Kind::Skill if agent == AgentId::Codex => TargetFile::CodexSkill {
+                        name: name.clone(),
+                        components: path
+                            .iter()
+                            .map(|part| {
+                                part.to_str()
+                                    .ok_or(ActivationError::Unsupported)
+                                    .map(str::to_owned)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    },
                     Kind::Skill => TargetFile::Skill {
                         name: name.clone(),
                         components: path
@@ -834,7 +877,11 @@ fn desired_files(
         }
         insert(
             &mut desired,
-            TargetFile::Instructions,
+            if agent == AgentId::Codex {
+                TargetFile::CodexInstructions
+            } else {
+                TargetFile::Instructions
+            },
             files
                 .into_iter()
                 .next()
@@ -872,6 +919,7 @@ fn plan_links(
     id: &str,
     reads: &mut usize,
 ) -> Result<BTreeMap<String, LinkPlan>, ActivationError> {
+    let mode = effective_skill_mode(mode, cfg!(windows));
     let skills: BTreeSet<String> = desired
         .values()
         .filter_map(|file| match &file.target {
@@ -1058,6 +1106,16 @@ impl Archives<'_> {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn windows_uses_copy_even_for_explicit_link_mode() {
+        assert_eq!(effective_skill_mode(SkillMode::Link, true), SkillMode::Copy);
+        assert_eq!(effective_skill_mode(SkillMode::Copy, true), SkillMode::Copy);
+        assert_eq!(
+            effective_skill_mode(SkillMode::Link, false),
+            SkillMode::Link
+        );
+    }
     fn draft() -> Draft {
         Draft {
             view: ActivationView::empty(),

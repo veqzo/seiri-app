@@ -4,7 +4,9 @@
 use super::{acknowledge, parse_state, ActivationError};
 use crate::{
     backup_crypto::Vault,
-    file_transactions::{self, FileChange, FileTransactions, TargetFile},
+    file_transactions::{
+        self, CodexProfileRoots, FileChange, FileTransactions, TargetFile, TransactionError,
+    },
     mcp::NativeSecretStore,
     profile_store::unique_id,
     project_store::ProjectStore,
@@ -27,6 +29,8 @@ pub fn release_mcp_with_vault(
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
     let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
+    // The legacy release does not know how to clear Codex ownership.
+    transactions.refuse_codex_state()?;
     // Only for a key that cannot be read; a working key keeps the normal recovery.
     if !transactions.backup_key_unreadable()? {
         return Err(ActivationError::Conflict);
@@ -40,7 +44,79 @@ pub fn release_mcp_with_vault(
             .map(|_| ())?,
         None => transactions.recover_without_mcp().map(|_| ())?,
     }
-    release_scope(&transactions)?;
+    release_claude_scopes(&transactions, &projects, seiri, claude, &vault)?;
+    transactions.release_mcp_marker().map_err(Into::into)
+}
+
+/// Release all managed scopes after a lost key. Agent roots are trusted native inputs.
+pub fn release_mcp_coordinated_with_vault(
+    seiri: &Path,
+    claude: &Path,
+    codex: &Path,
+    agents: &Path,
+    home: &Path,
+    acknowledged: bool,
+    vault: Arc<dyn Vault>,
+) -> Result<(), ActivationError> {
+    acknowledge(acknowledged)?;
+    let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
+    if !transactions.backup_key_unreadable()? {
+        return Err(ActivationError::Conflict);
+    }
+    let projects = ProjectStore::new(
+        seiri.to_owned(),
+        claude
+            .parent()
+            .ok_or(ActivationError::Unavailable)?
+            .to_owned(),
+    );
+    if let Some((identity, binding)) = transactions.pending_codex_metadata()? {
+        if let Some(binding) = binding {
+            let detached = FileTransactions::open_detached_codex_state(
+                seiri,
+                claude,
+                identity,
+                binding,
+                vault.clone(),
+            )?;
+            if detached.pending_is_state_only()? {
+                detached.recover()?;
+            } else {
+                let roots = CodexProfileRoots::capture(seiri, codex, agents, claude, home)?;
+                FileTransactions::open_codex_profile_with_keys(roots, vault.clone())?
+                    .release_codex_pending(true)?;
+            }
+        } else {
+            FileTransactions::open_codex_with_keys(seiri, codex, vault.clone())?
+                .release_codex_pending(true)?;
+        }
+    } else {
+        match transactions.pending_project()? {
+            Some(id) => project_transactions(&projects, seiri, claude, &id, &vault)
+                .map_err(|_| ActivationError::RecoveryRequired)?
+                .recover_without_mcp()
+                .map(|_| ())?,
+            None => transactions.recover_without_mcp().map(|_| ())?,
+        }
+    }
+    release_claude_scopes(&transactions, &projects, seiri, claude, &vault)?;
+    super::codex_state::release_state(seiri, claude, vault.clone())?;
+    transactions
+        .release_mcp_marker_checked(|| {
+            super::codex_state::verify_released(seiri, claude, vault)
+                .map_err(|_| TransactionError::RecoveryRequired)
+        })
+        .map_err(Into::into)
+}
+
+fn release_claude_scopes(
+    transactions: &FileTransactions,
+    projects: &ProjectStore,
+    seiri: &Path,
+    claude: &Path,
+    vault: &Arc<dyn Vault>,
+) -> Result<(), ActivationError> {
+    release_scope(transactions)?;
     for id in projects
         .ids_with_state()
         .map_err(|_| ActivationError::ProjectUnavailable)?
@@ -48,12 +124,10 @@ pub fn release_mcp_with_vault(
         // The state is read without the folder; only MCP ownership needs it open.
         let state = FileTransactions::project_state(seiri, claude, &id)?;
         if parse_state(state.as_deref())?.is_some_and(|state| state.mcp.is_some()) {
-            release_scope(&project_transactions(
-                &projects, seiri, claude, &id, &vault,
-            )?)?;
+            release_scope(&project_transactions(projects, seiri, claude, &id, vault)?)?;
         }
     }
-    transactions.release_mcp_marker().map_err(Into::into)
+    Ok(())
 }
 
 fn project_transactions(

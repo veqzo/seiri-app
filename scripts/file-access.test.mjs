@@ -88,7 +88,7 @@ test("a test item never hides the shipped code after it", () => {
 });
 
 test("a narrow allowance covers only its listed pattern", () => {
-  const path = "crates/core/src/file_transactions.rs";
+  const path = "crates/core/src/file_transactions/fs_ops.rs";
   assert.deepEqual(
     checkFileAccess([{ path, source: "options.read(true);" }]),
     [],

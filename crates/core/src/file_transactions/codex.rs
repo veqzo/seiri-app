@@ -4,9 +4,188 @@ use super::*;
 pub(super) struct CodexScope {
     path: PathBuf,
     pub(super) identity: (u64, u64),
+    profile_roots: Option<CodexProfileRoots>,
+    detached: Option<SkillRootBinding>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkillRootBinding {
+    pub(crate) agents: (u64, u64),
+    #[serde(deserialize_with = "deserialize_skills")]
+    pub(crate) skills: Option<(u64, u64)>,
+}
+
+type PendingCodexMetadata = ((u64, u64), Option<SkillRootBinding>);
+
+fn deserialize_skills<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<(u64, u64)>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+/// Identities captured from trusted, no-follow roots for Codex profile activation.
+#[derive(Clone)]
+pub struct CodexProfileRoots {
+    paths: [PathBuf; 5],
+    identities: [(u64, u64); 5],
+    skills_identity: Option<(u64, u64)>,
+}
+
+impl CodexProfileRoots {
+    pub(crate) fn seiri_path(&self) -> &Path {
+        &self.paths[0]
+    }
+
+    fn binding(&self) -> SkillRootBinding {
+        SkillRootBinding {
+            agents: self.identities[2],
+            skills: self.skills_identity,
+        }
+    }
+    /// Rejects overlapping managed roots and any managed root equal to home.
+    pub fn capture(
+        seiri: &Path,
+        codex: &Path,
+        agents: &Path,
+        claude: &Path,
+        home: &Path,
+    ) -> Result<Self, TransactionError> {
+        let paths = [seiri, codex, agents, claude, home].map(Path::to_owned);
+        let identities = Self::validate(&paths)?;
+        let skills_identity = Self::skills_identity(&paths[2])?;
+        Self::validate_skills_overlap(&paths, skills_identity)?;
+        Ok(Self {
+            paths,
+            identities,
+            skills_identity,
+        })
+    }
+
+    /// Fail closed if a root was replaced or the root relationships changed.
+    pub fn recheck(&self) -> Result<(), TransactionError> {
+        let skills_identity = Self::skills_identity(&self.paths[2])?;
+        if Self::validate(&self.paths)? != self.identities
+            || skills_identity != self.skills_identity
+        {
+            return Err(TransactionError::Conflict);
+        }
+        Self::validate_skills_overlap(&self.paths, skills_identity)?;
+        Ok(())
+    }
+
+    /// Creates the skills directory exclusively when a selected profile needs it.
+    /// The caller must prepare a new plan after this operation.
+    pub(crate) fn create_skills_for_profile(self) -> Result<Self, TransactionError> {
+        self.recheck()?;
+        if self.skills_identity.is_some() {
+            return Ok(self);
+        }
+        let root = safe_fs::open_root(&self.paths[2]).map_err(unavailable)?;
+        if folder_identity(&root).map_err(unavailable)? != self.identities[2] {
+            return Err(TransactionError::Conflict);
+        }
+        root.create_dir("skills").map_err(unavailable)?;
+        let dir = root.open_dir_nofollow("skills").map_err(unavailable)?;
+        let dir = safe_fs::checked_directory(dir).map_err(unavailable)?;
+        let identity = folder_identity(&dir).map_err(unavailable)?;
+        if Self::validate(&self.paths)? != self.identities
+            || Self::skills_identity(&self.paths[2])? != Some(identity)
+        {
+            return Err(TransactionError::Conflict);
+        }
+        Self::validate_skills_overlap(&self.paths, Some(identity))?;
+        Ok(Self {
+            skills_identity: Some(identity),
+            ..self
+        })
+    }
+
+    fn skills_identity(agents: &Path) -> Result<Option<(u64, u64)>, TransactionError> {
+        let root = safe_fs::open_root(agents).map_err(unavailable)?;
+        match root.symlink_metadata("skills") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(TransactionError::Invalid),
+            Ok(_) => {
+                let dir = root.open_dir_nofollow("skills").map_err(unavailable)?;
+                let dir = safe_fs::checked_directory(dir).map_err(unavailable)?;
+                Ok(Some(folder_identity(&dir).map_err(unavailable)?))
+            }
+        }
+    }
+
+    fn validate_skills_overlap(
+        paths: &[PathBuf; 5],
+        skills: Option<(u64, u64)>,
+    ) -> Result<(), TransactionError> {
+        let Some(skills) = skills else {
+            return Ok(());
+        };
+        for path in paths {
+            for ancestor in path.ancestors() {
+                let dir = safe_fs::open_root(ancestor).map_err(unavailable)?;
+                if folder_identity(&dir).map_err(unavailable)? == skills {
+                    return Err(TransactionError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(paths: &[PathBuf; 5]) -> Result<[(u64, u64); 5], TransactionError> {
+        let [seiri, codex, agents, claude, home] = paths;
+        let roots = [seiri, codex, agents, claude];
+        let home = safe_fs::open_root(home).map_err(unavailable)?;
+        let home_identity = folder_identity(&home).map_err(unavailable)?;
+        let mut identities = [(0, 0); 5];
+        for (index, path) in roots.iter().enumerate() {
+            let root = safe_fs::open_root(path).map_err(unavailable)?;
+            let identity = folder_identity(&root).map_err(unavailable)?;
+            if identity == home_identity {
+                return Err(TransactionError::Invalid);
+            }
+            identities[index] = identity;
+        }
+        identities[4] = home_identity;
+        for (index, path) in roots.iter().enumerate() {
+            for ancestor in path.ancestors() {
+                let dir = safe_fs::open_root(ancestor).map_err(unavailable)?;
+                let identity = folder_identity(&dir).map_err(unavailable)?;
+                if identities[..4]
+                    .iter()
+                    .enumerate()
+                    .any(|(other, candidate)| other != index && *candidate == identity)
+                {
+                    return Err(TransactionError::Invalid);
+                }
+            }
+        }
+        Ok(identities)
+    }
 }
 
 impl FileTransactions {
+    pub(crate) fn create_codex_skills(
+        &self,
+        expected_state: Option<&[u8]>,
+    ) -> Result<Self, TransactionError> {
+        let _lock = self.lock()?;
+        if self.pending()?.is_some() {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        if self.read(&TargetFile::CodexState)?.as_deref() != expected_state {
+            return Err(TransactionError::Conflict);
+        }
+        let roots = self
+            .codex
+            .as_ref()
+            .and_then(|scope| scope.profile_roots.as_ref())
+            .ok_or(TransactionError::Invalid)?
+            .clone()
+            .create_skills_for_profile()?;
+        let keys = self.keys.clone().ok_or(TransactionError::Invalid)?;
+        Self::open_codex_profile_with_keys(roots, keys)
+    }
     /// Native trusted roots only. This does not discover or activate a profile.
     pub fn open_codex_with_keys(
         seiri_root: &Path,
@@ -21,16 +200,100 @@ impl FileTransactions {
         transactions.codex = Some(CodexScope {
             path: codex_root.to_owned(),
             identity,
+            profile_roots: None,
+            detached: None,
         });
         transactions.keys = Some(keys);
         Ok(transactions)
+    }
+
+    /// Opens a guarded profile scope with identity-bound roots.
+    pub fn open_codex_profile_with_keys(
+        roots: CodexProfileRoots,
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        roots.recheck()?;
+        let mut transactions = Self::open_codex_with_keys(&roots.paths[0], &roots.paths[1], keys)?;
+        if transactions.scope_identity() != Some(roots.identities[1]) {
+            return Err(TransactionError::Conflict);
+        }
+        transactions
+            .codex
+            .as_mut()
+            .ok_or(TransactionError::Invalid)?
+            .profile_roots = Some(roots);
+        Ok(transactions)
+    }
+
+    pub(crate) fn skill_root_binding(&self) -> Option<SkillRootBinding> {
+        let scope = self.codex.as_ref()?;
+        scope
+            .profile_roots
+            .as_ref()
+            .map(CodexProfileRoots::binding)
+            .or(scope.detached)
+    }
+
+    /// A fixed state-only scope for releasing ownership when the agent root moved.
+    pub(crate) fn open_detached_codex_state(
+        seiri: &Path,
+        claude: &Path,
+        identity: (u64, u64),
+        binding: SkillRootBinding,
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        let mut store = Self::open_with_keys(seiri, claude, keys)?;
+        store.codex = Some(CodexScope {
+            path: PathBuf::new(),
+            identity,
+            profile_roots: None,
+            detached: Some(binding),
+        });
+        Ok(store)
+    }
+
+    pub(super) fn detached_codex(&self) -> bool {
+        self.codex
+            .as_ref()
+            .is_some_and(|scope| scope.detached.is_some())
+    }
+
+    pub(crate) fn pending_codex_metadata(
+        &self,
+    ) -> Result<Option<PendingCodexMetadata>, TransactionError> {
+        let Some(pending) = self.pending()? else {
+            return Ok(None);
+        };
+        if pending.agent != Some(TransactionAgent::Codex) {
+            return Ok(None);
+        }
+        Ok(Some((
+            pending.identity.ok_or(TransactionError::RecoveryRequired)?,
+            pending.skill_root,
+        )))
+    }
+
+    pub(crate) fn pending_is_state_only(&self) -> Result<bool, TransactionError> {
+        if !self.detached_codex() {
+            return Err(TransactionError::Invalid);
+        }
+        let pending = self.pending()?.ok_or(TransactionError::RecoveryRequired)?;
+        if !self.matches_pending(&pending) {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let archive = self.archive(&pending.id, false)?;
+        Ok(archive
+            .manifest
+            .entries
+            .iter()
+            .all(|entry| entry.target == TargetFile::CodexState))
     }
 
     pub(super) fn agent(&self) -> Option<TransactionAgent> {
         self.codex.as_ref().map(|_| TransactionAgent::Codex)
     }
 
-    pub(super) fn scope_identity(&self) -> Option<(u64, u64)> {
+    pub(crate) fn scope_identity(&self) -> Option<(u64, u64)> {
         self.codex
             .as_ref()
             .map(|scope| scope.identity)
@@ -41,30 +304,96 @@ impl FileTransactions {
         pending.agent == self.agent()
             && pending.project.as_deref() == self.project_id()
             && pending.identity == self.scope_identity()
+            && pending.skill_root == self.skill_root_binding()
     }
 
     pub(super) fn admit_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
-        if self.codex.is_some() != (*target == TargetFile::CodexMcpConfig) {
+        if self.detached_codex() {
+            return if *target == TargetFile::CodexState {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
+        let codex_target = matches!(
+            target,
+            TargetFile::CodexMcpConfig
+                | TargetFile::CodexState
+                | TargetFile::CodexInstructions
+                | TargetFile::CodexSkill { .. }
+                | TargetFile::CodexSkillLink { .. }
+        );
+        if self.codex.is_some() != codex_target
+            || (codex_target
+                && *target != TargetFile::CodexMcpConfig
+                && self.skill_root_binding().is_none())
+        {
             return Err(TransactionError::Invalid);
         }
         Ok(())
     }
 
+    pub(super) fn admit_archive_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
+        if self.detached_codex() {
+            return if matches!(
+                target,
+                TargetFile::CodexMcpConfig
+                    | TargetFile::CodexState
+                    | TargetFile::CodexInstructions
+                    | TargetFile::CodexSkill { .. }
+                    | TargetFile::CodexSkillLink { .. }
+            ) {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
+        self.admit_target(target)
+    }
+
     pub(super) fn validate_manifest_scope(
         &self,
         manifest: &Manifest,
+        historical: bool,
     ) -> Result<(), TransactionError> {
+        let historical_absence = if historical {
+            match (
+                manifest.skill_root,
+                self.skill_root_binding(),
+                self.codex
+                    .as_ref()
+                    .and_then(|scope| scope.profile_roots.as_ref()),
+            ) {
+                (Some(old), Some(now), Some(roots))
+                    if old.agents == now.agents && old.skills.is_none() && now.skills.is_some() =>
+                {
+                    roots.recheck()?;
+                    !manifest.entries.iter().any(|entry| {
+                        matches!(
+                            entry.target,
+                            TargetFile::CodexSkill { .. } | TargetFile::CodexSkillLink { .. }
+                        )
+                    })
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
         let valid = if self.codex.is_some() {
             manifest.version == 8
                 && manifest.agent == self.agent()
                 && manifest.identity == self.scope_identity()
+                && (manifest.skill_root == self.skill_root_binding() || historical_absence)
                 && manifest.project.is_none()
-                && manifest.entries.len() == 1
-                && manifest.entries[0].target == TargetFile::CodexMcpConfig
+                && (manifest.skill_root.is_some()
+                    || (manifest.entries.len() == 1
+                        && manifest.entries[0].target == TargetFile::CodexMcpConfig))
         } else {
             matches!(manifest.version, 1..=7)
                 && manifest.agent.is_none()
                 && manifest.identity.is_none()
+                && manifest.skill_root.is_none()
                 && (manifest.version >= 6) == manifest.project.is_some()
                 && manifest.project.as_deref() == self.project_id()
         };
@@ -77,11 +406,112 @@ impl FileTransactions {
 
     fn codex_root(&self) -> Result<Dir, TransactionError> {
         let scope = self.codex.as_ref().ok_or(TransactionError::Invalid)?;
+        if let Some(roots) = &scope.profile_roots {
+            roots.recheck()?;
+        }
         let root = safe_fs::open_root(&scope.path).map_err(unavailable)?;
         if folder_identity(&root).map_err(unavailable)? != scope.identity {
             return Err(TransactionError::Conflict);
         }
         Ok(root)
+    }
+
+    pub(crate) fn codex_override_exists(&self) -> Result<bool, TransactionError> {
+        match self.codex_root()?.symlink_metadata("AGENTS.override.md") {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    fn codex_skills_root(&self) -> Result<Option<Dir>, TransactionError> {
+        let roots = self
+            .codex
+            .as_ref()
+            .and_then(|scope| scope.profile_roots.as_ref())
+            .ok_or(TransactionError::Invalid)?;
+        roots.recheck()?;
+        let agents = safe_fs::open_root(&roots.paths[2]).map_err(unavailable)?;
+        if folder_identity(&agents).map_err(unavailable)? != roots.identities[2] {
+            return Err(TransactionError::Conflict);
+        }
+        let Some(identity) = roots.skills_identity else {
+            return match agents.symlink_metadata("skills") {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(TransactionError::Conflict),
+            };
+        };
+        let skills = agents.open_dir_nofollow("skills").map_err(unavailable)?;
+        let skills = safe_fs::checked_directory(skills).map_err(unavailable)?;
+        if folder_identity(&skills).map_err(unavailable)? != identity {
+            return Err(TransactionError::Conflict);
+        }
+        Ok(Some(skills))
+    }
+
+    pub(super) fn codex_location(
+        &self,
+        target: &TargetFile,
+    ) -> Result<Option<(Dir, PathBuf)>, TransactionError> {
+        if self.detached_codex() {
+            return if *target == TargetFile::CodexState {
+                Ok(Some((
+                    self.seiri.try_clone().map_err(unavailable)?,
+                    target.path()?,
+                )))
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
+        let scope = self.codex.as_ref().ok_or(TransactionError::Invalid)?;
+        let roots = scope
+            .profile_roots
+            .as_ref()
+            .ok_or(TransactionError::Invalid)?;
+        roots.recheck()?;
+        match target {
+            TargetFile::CodexState => Ok(Some((
+                self.seiri.try_clone().map_err(unavailable)?,
+                target.path()?,
+            ))),
+            TargetFile::CodexInstructions => Ok(Some((self.codex_root()?, target.path()?))),
+            TargetFile::CodexSkill { .. } | TargetFile::CodexSkillLink { .. } => {
+                let path = target.path()?;
+                let path = path
+                    .strip_prefix("skills")
+                    .map_err(|_| TransactionError::Invalid)?
+                    .to_owned();
+                Ok(self.codex_skills_root()?.map(|skills| (skills, path)))
+            }
+            _ => Err(TransactionError::Invalid),
+        }
+    }
+
+    pub(super) fn read_codex_link(&self, name: &str) -> Result<Option<Vec<u8>>, TransactionError> {
+        let Some(skills) = self.codex_skills_root()? else {
+            return Ok(None);
+        };
+        self.read_link_at(&skills, name)
+    }
+
+    pub(super) fn write_codex_link(
+        &self,
+        name: &str,
+        bytes: Option<&[u8]>,
+        expected: &Option<Vec<u8>>,
+    ) -> Result<(), TransactionError> {
+        let target = TargetFile::CodexSkillLink {
+            name: name.to_owned(),
+        };
+        self.check_target(&target, expected)?;
+        let Some(skills) = self.codex_skills_root()? else {
+            return if bytes.is_none() {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        };
+        self.write_link_at(&skills, name, bytes, expected)
     }
 
     pub(super) fn read_codex(&self) -> Result<Option<Vec<u8>>, TransactionError> {
@@ -178,12 +608,23 @@ impl FileTransactions {
         if !self.matches_pending(&pending) {
             return Err(TransactionError::RecoveryRequired);
         }
-        let archive = self.archive(&pending.id)?;
+        let archive = self.archive(&pending.id, false)?;
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
+        let completed = marker(&archive.record, "completed")?;
+        if completed && marker(&archive.record, "rolled-back")? {
+            return Err(TransactionError::RecoveryRequired);
+        }
         self.clean_codex_temporary(&pending.id)?;
         if !marker(&archive.record, RELEASED)? {
+            if !completed {
+                let (_, changes) = self
+                    .load_with(&pending.id, true)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                self.rollback(&changes)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+            }
             publish(&archive.record, RELEASED, b"1")?;
         }
         self.clear_pending()

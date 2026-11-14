@@ -51,9 +51,31 @@ impl FileTransactions {
         self.apply_locked(id, changes, true, |_| Ok(())).map(|_| ())
     }
 
+    /// A Codex drift release journals only state and is never undoable.
+    pub(crate) fn release_codex_ownership_record(
+        &self,
+        id: String,
+        change: FileChange,
+    ) -> Result<(), TransactionError> {
+        if self.codex.is_none() || self.detached_codex() || change.target != TargetFile::CodexState
+        {
+            return Err(TransactionError::Invalid);
+        }
+        let _lock = self.lock()?;
+        self.apply_locked(id, vec![change], true, |_| Ok(()))
+            .map(|_| ())
+    }
+
     /// Removes the key marker, so the next MCP apply may create a new key. It runs after
     /// every scope was released; a repeated release finds no MCP ownership and ends here.
     pub(crate) fn release_mcp_marker(&self) -> Result<(), TransactionError> {
+        self.release_mcp_marker_checked(|| self.refuse_codex_state())
+    }
+
+    pub(crate) fn release_mcp_marker_checked(
+        &self,
+        check: impl FnOnce() -> Result<(), TransactionError>,
+    ) -> Result<(), TransactionError> {
         let _lock = self.lock()?;
         if self.has_pending()? {
             return Err(TransactionError::RecoveryRequired);
@@ -61,10 +83,19 @@ impl FileTransactions {
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
+        check()?;
         match self.seiri.remove_file(KEY_MARKER) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(TransactionError::Unavailable),
+        }
+    }
+
+    pub(crate) fn refuse_codex_state(&self) -> Result<(), TransactionError> {
+        match self.seiri.symlink_metadata("codex-activation-state.json") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(TransactionError::Unavailable),
+            Ok(_) => Err(TransactionError::RecoveryRequired),
         }
     }
 

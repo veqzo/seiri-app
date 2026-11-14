@@ -51,9 +51,8 @@ export const allowedReaders = new Map([
     "crates/core/src/file_transactions.rs",
     {
       reason:
-        "no-follow open of the fixed ~/.seiri/activation.lock; self.read delegates to safe_fs; Self::open opens roots through safe_fs",
+        "self.read delegates to safe_fs; Self::open opens roots through safe_fs",
       allow: [
-        String.raw`\.read\(true\)`,
         String.raw`\.open(_with)?\s*\(`,
         String.raw`::open\s*\(`,
         PATH_READ,
@@ -61,10 +60,17 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/file_transactions/fs_ops.rs",
+    {
+      reason: "no-follow open of the fixed activation lock and exclusive temporary files; no content reads",
+      allow: [String.raw`\.read\(true\)`, String.raw`\.open(_with)?\s*\(`],
+    },
+  ],
+  [
     "crates/core/src/file_transactions/codex.rs",
     {
-      reason: "Self::open opens guarded roots; exclusive fixed Codex temporary creation; content reads use safe_fs",
-      allow: [String.raw`::open\s*\(`, String.raw`\.open(_with)?\s*\(`],
+      reason: "Self::open opens guarded roots; self.read delegates to safe_fs; exclusive fixed Codex temporary creation",
+      allow: [String.raw`::open\s*\(`, String.raw`\.open(_with)?\s*\(`, PATH_READ],
     },
   ],
   [
@@ -73,6 +79,22 @@ export const allowedReaders = new Map([
       reason: "backup_crypto::open decrypts bytes in memory; ~/.claude.json reads use safe_fs",
       allow: [String.raw`::open\s*\(`],
     },
+  ],
+  [
+    "crates/core/src/activation_apply/codex_mcp.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
+    "crates/core/src/activation_apply/codex_state.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
+    "crates/core/src/activation_apply/codex_profile.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
+    "crates/core/src/activation_apply/codex_undo.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
   ],
   [
     "crates/core/src/activation_apply/mcp.rs",

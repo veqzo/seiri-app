@@ -157,6 +157,27 @@ fn sse_extra_and_odd_names_block_before_any_secret_is_read() {
 }
 
 #[test]
+fn profile_validates_every_server_before_reading_secrets() {
+    let f = Fixture::new();
+    let store = f.import(json!({
+        "valid": {"command": "npx"},
+        "legacy": {"type": "sse", "url": "https://example.invalid/events"}
+    }));
+    assert!(matches!(
+        f.mcp()
+            .resolve_codex_profile(&["valid".into(), "legacy".into()], &store),
+        Err(CodexResolveError::Sse)
+    ));
+    assert_eq!(store.reads.get(), 0);
+    let result = f
+        .mcp()
+        .resolve_codex_profile(&["valid".into()], &store)
+        .unwrap();
+    assert_eq!(result[0].name, "valid");
+    assert!(store.reads.get() > 0);
+}
+
+#[test]
 fn oversized_values_are_a_limit_error() {
     let f = Fixture::new();
     let mut store = f.import(json!({"local": {"command": "npx"}}));

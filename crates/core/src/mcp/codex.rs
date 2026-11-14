@@ -46,12 +46,31 @@ impl fmt::Display for CodexResolveError {
 impl std::error::Error for CodexResolveError {}
 
 impl McpLibrary {
-    /// Native-only adapter input. Never expose this result through IPC or previews.
-    pub fn resolve_codex(
+    /// Validate every selected document before resolving any secret.
+    pub fn resolve_codex_profile(
         &self,
-        name: &str,
+        names: &[String],
         reader: &dyn SecretReader,
-    ) -> Result<ServerSpec, CodexResolveError> {
+    ) -> Result<Vec<ServerSpec>, CodexResolveError> {
+        if names.len() > super::MAX_SERVERS {
+            return Err(McpError::Limit.into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut documents = Vec::with_capacity(names.len());
+        for name in names {
+            if !seen.insert(name) {
+                return Err(McpError::Invalid.into());
+            }
+            documents.push(self.codex_document(name)?);
+        }
+        names
+            .iter()
+            .zip(documents)
+            .map(|(name, document)| Self::resolve_codex_document(name, document, reader))
+            .collect()
+    }
+
+    fn codex_document(&self, name: &str) -> Result<Document, CodexResolveError> {
         validate_name(name).map_err(|_| McpError::Invalid)?;
         if !codex_toml::valid_name(name) {
             return Err(CodexResolveError::Name);
@@ -70,6 +89,27 @@ impl McpLibrary {
         if document.extra.is_some() {
             return Err(CodexResolveError::Extra);
         }
+        if matches!(document.transport, Transport::Sse) {
+            return Err(CodexResolveError::Sse);
+        }
+        Ok(document)
+    }
+
+    /// Native-only adapter input. Never expose this result through IPC or previews.
+    pub fn resolve_codex(
+        &self,
+        name: &str,
+        reader: &dyn SecretReader,
+    ) -> Result<ServerSpec, CodexResolveError> {
+        let document = self.codex_document(name)?;
+        Self::resolve_codex_document(name, document, reader)
+    }
+
+    fn resolve_codex_document(
+        name: &str,
+        document: Document,
+        reader: &dyn SecretReader,
+    ) -> Result<ServerSpec, CodexResolveError> {
         let transport = match document.transport {
             Transport::Sse => return Err(CodexResolveError::Sse),
             Transport::Stdio => {

@@ -12,9 +12,6 @@ use tauri::{
 };
 
 const TRAY_ID: &str = "main";
-/// The same artwork as the app icon. It does not depend on the window icon
-/// that the build embeds, so the tray always has an image.
-const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 struct Snapshot {
     profiles: Vec<String>,
@@ -37,19 +34,16 @@ fn template_rgba(rgba: &[u8]) -> Vec<u8> {
 }
 
 fn tray_icon(app: &AppHandle) -> Option<Image<'static>> {
-    let embedded = Image::from_bytes(ICON_PNG).ok();
+    let icon = app.default_window_icon()?;
     if cfg!(target_os = "macos") {
-        let image = embedded?;
         return Some(Image::new_owned(
-            template_rgba(image.rgba()),
-            image.width(),
-            image.height(),
+            template_rgba(icon.rgba()),
+            icon.width(),
+            icon.height(),
         ));
     }
     // Windows: the colored icon stays readable on a light and a dark taskbar.
-    app.default_window_icon()
-        .map(|icon| icon.clone().to_owned())
-        .or(embedded)
+    Some(icon.clone().to_owned())
 }
 
 /// Creates the tray with a placeholder menu, then fills it. A tray that cannot be
@@ -213,13 +207,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_embedded_icon_decodes() {
-        let image = Image::from_bytes(ICON_PNG).expect("icons/icon.png decodes");
-        assert_eq!((image.width(), image.height()), (512, 512));
-        assert_eq!(image.rgba().len(), 512 * 512 * 4);
-    }
-
-    #[test]
     fn the_template_keeps_the_light_glyph_and_drops_the_dark_tile() {
         let glyph = [255, 255, 255, 255];
         let tile = [23, 24, 27, 255];
@@ -229,15 +216,5 @@ mod tests {
         assert_eq!(out[3], 255);
         assert!(out[7] < 30);
         assert_eq!(out[11], 0);
-    }
-
-    #[test]
-    fn the_template_of_the_app_icon_has_visible_and_transparent_pixels() {
-        let image = Image::from_bytes(ICON_PNG).unwrap();
-        let out = template_rgba(image.rgba());
-        let opaque = out.chunks_exact(4).filter(|p| p[3] > 200).count();
-        let clear = out.chunks_exact(4).filter(|p| p[3] < 30).count();
-        assert!(opaque > 5_000, "glyph pixels: {opaque}");
-        assert!(clear > opaque, "background pixels: {clear}");
     }
 }

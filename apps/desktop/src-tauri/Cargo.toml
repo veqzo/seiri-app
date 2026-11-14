@@ -15,7 +15,7 @@ seiri-core = { path = "../../../crates/core", version = "=0.1.0" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tauri = { workspace = true, features = ["tray-icon", "image-png"] }
+tauri = { workspace = true, features = ["tray-icon"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

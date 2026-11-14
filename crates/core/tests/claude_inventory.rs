@@ -210,8 +210,13 @@ fn reports_missing_manifests_and_wrong_candidate_types_without_hiding_valid_item
             .iter()
             .filter(|issue| issue.kind == IssueKind::UnexpectedFileType)
             .count(),
-        3
+        2
     );
+    assert!(report
+        .issues
+        .iter()
+        .any(|issue| issue.kind == IssueKind::LooseSkillFile
+            && issue.relative_path == Path::new("skills/file")));
 }
 
 #[test]

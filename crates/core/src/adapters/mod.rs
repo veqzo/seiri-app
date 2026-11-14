@@ -45,6 +45,8 @@ pub enum RootStatus {
 pub enum IssueKind {
     LinkOrReparsePoint,
     UnexpectedFileType,
+    /// A regular file directly in `skills/`. Skills are folders, so Seiri ignores it.
+    LooseSkillFile,
     MissingSkillManifest,
     CollectionLimitExceeded,
     Io(io::ErrorKind),

@@ -111,7 +111,7 @@ export function FirstRun({
               {setup.issues > 0 && (
                 <span className="setup-note">
                   {plural(setup.issues, "entry", "entries")}{" "}
-                  skipped. Doctor shows the details.
+                  skipped. Open Doctor to see which entries and why.
                 </span>
               )}
               {setup.root === "rejected" && (

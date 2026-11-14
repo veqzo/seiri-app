@@ -64,7 +64,11 @@ async function desktop(page: Page, options: Options = {}) {
           return { ...report, imported: 1, cleanupFailed: 0 };
         }
         if (command === "create_profile") {
-          const profile = { name: "Standard", scope: "global", targets: ["claude"], skills: 0, agents: 0, commands: 0, mcp: 0, instructions: 0 };
+          const { name } = args as { name: string };
+          // Same rule as the Rust validator (profile_store::validate_name).
+          if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name))
+            throw "Use 1–64 lowercase letters, digits, dots, hyphens or underscores. Start with a letter or digit; avoid device names and trailing dots.";
+          const profile = { name: "standard", scope: "global", targets: ["claude"], skills: 0, agents: 0, commands: 0, mcp: 0, instructions: 0 };
           state.profiles = [profile];
           return profile;
         }
@@ -78,7 +82,7 @@ async function desktop(page: Page, options: Options = {}) {
             state.loseSave = false;
             throw "Profile storage is unavailable. Retry the operation.";
           }
-          const profile = { name: "Standard", scope: "global", targets: ["claude"], skills: 1, agents: 1, commands: 1, mcp: 1, instructions: 1 };
+          const profile = { name: "standard", scope: "global", targets: ["claude"], skills: 1, agents: 1, commands: 1, mcp: 1, instructions: 1 };
           state.profiles = [profile];
           return profile;
         }
@@ -96,7 +100,7 @@ const calls = (page: Page) =>
     (window as unknown as { calls: { command: string; args: unknown }[] }).calls,
   );
 
-test("first run imports the setup into one Standard profile", async ({ page }) => {
+test("first run imports the setup into one standard profile", async ({ page }) => {
   await desktop(page);
   await expect(
     page.getByRole("heading", { name: "Welcome. We found your setup." }),
@@ -115,7 +119,7 @@ test("first run imports the setup into one Standard profile", async ({ page }) =
   await page.getByRole("button", { name: "Import and continue" }).click();
   await expect(page.getByRole("heading", { name: "Profiles", level: 1 })).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Standard", pressed: true }),
+    page.getByRole("button", { name: "standard", pressed: true }),
   ).toBeVisible();
   const log = await calls(page);
   const writes = log
@@ -128,7 +132,7 @@ test("first run imports the setup into one Standard profile", async ({ page }) =
     "save_profile_references",
   ]);
   expect(log.find((call) => call.command === "save_profile_references")?.args).toEqual({
-    name: "Standard",
+    name: "standard",
     expected: { mcp: [], skills: [], agents: [], commands: [], instructions: null },
     references: {
       mcp: ["github"],
@@ -143,6 +147,7 @@ test("first run imports the setup into one Standard profile", async ({ page }) =
 test("a failed step shows an alert and Retry resumes at that step", async ({ page }) => {
   await desktop(page, { failMcpOnce: true });
   await page.getByRole("button", { name: "Import and continue" }).click();
+  await expect(page.getByRole("alert")).toContainText("Importing MCP servers failed.");
   await expect(page.getByRole("alert")).toContainText("Some items could not be imported");
   await page.getByRole("button", { name: "Retry" }).click();
   await expect(page.getByRole("heading", { name: "Profiles", level: 1 })).toBeVisible();

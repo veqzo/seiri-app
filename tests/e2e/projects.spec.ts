@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 const config = JSON.parse(readFileSync(new URL("../../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 const id = "0123456789abcdef0123456789abcdef";
 
-async function desktop(page: Page, mode: "normal" | "pending" = "normal") {
+async function desktop(page: Page, mode: "normal" | "pending" | "blocked" | "malformed" = "normal") {
   await page.route("**/*", async (route) => {
     if (!route.request().isNavigationRequest()) return route.continue();
     const response = await route.fetch();
@@ -28,6 +28,14 @@ async function desktop(page: Page, mode: "normal" | "pending" = "normal") {
         case "register_project": registered = true; return project();
         case "preview_project_activation": {
           if (args.project !== id) throw new Error("Wrong project");
+          if (mode === "malformed") // A response the view cannot render: blockers is missing.
+            return { profile: "backend", rows: [], toolRulesDeferred: false,
+              activation: { token: null, activeProfile: null, undoTransaction: null, recoveryRequired: false, mcpRelease: false } };
+          if (mode === "blocked") // Same shape as ProjectPreview in the Rust core: no comparison rows.
+            return { profile: "backend", rows: [], toolRulesDeferred: false,
+              activation: { token: null, activeProfile: null, undoTransaction: null, recoveryRequired: false, mcpRelease: false,
+                blockers: ["Project MCP servers are supported on Windows only for now. Remove the MCP servers from the project profile before retrying."],
+                changes: [], settings: [], mcp: [], shadowing: [], managedFiles: 0, runningSessions: 0, sessionsUnverified: false } };
           plans += 1;
           token = pending ? null : `plan-${plans}`;
           return { profile: "backend", toolRulesDeferred: false,
@@ -89,6 +97,29 @@ test("registers a project, shows the token sum, warns about shadowing, activates
   const calls = await page.evaluate(() => (window as unknown as { calls: { command: string; args: Record<string, unknown> }[] }).calls);
   expect(calls.filter((call) => call.command === "list_profiles" && call.args.project === id).length).toBeGreaterThan(0);
   expect(calls.some((call) => call.command === "apply_profile_activation")).toBe(false);
+});
+
+test("a blocked project plan shows the blockers and no activate button", async ({ page }) => {
+  await desktop(page, "blocked");
+  await addProject(page);
+  await page.getByRole("button", { name: "Preview activation", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Activation preview" })).toBeVisible();
+  await expect(page.locator(".activation-blockers")).toContainText("Project MCP servers are supported on Windows only for now.");
+  await expect(page.getByRole("button", { name: "Activate file profile", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Close preview" })).toBeEnabled();
+});
+
+test("a render error shows Reload view instead of a black window", async ({ page }) => {
+  await desktop(page, "malformed");
+  await addProject(page);
+  await page.getByRole("button", { name: "Preview activation", exact: true }).click();
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("Something went wrong in this view");
+  const axe = await new AxeBuilder({ page }).include(".error-boundary").analyze();
+  expect(axe.violations).toEqual([]);
+  await alert.getByRole("button", { name: "Reload view" }).click();
+  await expect(page.getByRole("heading", { name: "Profiles", level: 1 })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("release dialog names the tmp files and needs the acknowledgement", async ({ page }) => {

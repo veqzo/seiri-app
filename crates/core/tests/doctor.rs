@@ -166,6 +166,26 @@ fn reports_inventory_issues_and_never_opens_credential_names() {
 }
 
 #[test]
+fn a_loose_license_file_in_skills_is_a_hint_not_a_warning() {
+    let f = Fixture::new();
+    f.file("claude/skills/LICENSE.md", "MIT");
+    f.file("claude/skills/credentials.md", "secret");
+    let report = f.run();
+    assert_eq!(
+        rules(&report),
+        vec![
+            (Severity::Info, Rule::LooseSkillFile, "skills/LICENSE.md"),
+            (
+                Severity::Info,
+                Rule::LooseSkillFile,
+                "skills/credentials.md"
+            ),
+        ]
+    );
+    assert_eq!(report.files_read, 0);
+}
+
+#[test]
 fn reports_stale_profile_references() {
     let f = Fixture::new();
     f.file(

@@ -17,7 +17,7 @@ export type Detection =
   | { status: "ready"; setup: Setup }
   | { status: "failed" };
 
-export const standardProfile = "Standard";
+export const standardProfile = "standard";
 
 /** Runs `detect_setup` once when `enabled` turns true. */
 export function useSetupDetection(enabled: boolean): Detection {
@@ -40,6 +40,13 @@ export function useSetupDetection(enabled: boolean): Detection {
 }
 
 export type Step = "files" | "mcp" | "create" | "references";
+/** Names the failed step in the error shown to the user. */
+export const stepLabel: Record<Step, string> = {
+  files: "Importing files",
+  mcp: "Importing MCP servers",
+  create: "Creating the profile",
+  references: "Adding items to the profile",
+};
 const steps: Step[] = ["files", "mcp", "create", "references"];
 export interface Choice {
   files: boolean;
@@ -134,7 +141,11 @@ export function useFirstRunImport(choice: Choice, onDone: () => void) {
       try {
         await runStep(step);
       } catch (error) {
-        setState({ status: "failed", step, message: storageError(error) });
+        setState({
+          status: "failed",
+          step,
+          message: `${stepLabel[step]} failed. ${storageError(error)}`,
+        });
         return;
       }
     }

@@ -193,6 +193,9 @@ impl ClaudeCodeInventory {
                 Ok(Some(metadata)) if metadata.is_dir() => {
                     self.candidate(&relative.join("SKILL.md"), kind, inventory);
                 }
+                Ok(Some(metadata)) if metadata.is_file() => {
+                    issue(inventory, &relative, IssueKind::LooseSkillFile);
+                }
                 Ok(Some(_)) => issue(inventory, &relative, IssueKind::UnexpectedFileType),
                 Ok(None) => issue(inventory, &relative, IssueKind::Io(io::ErrorKind::NotFound)),
                 Err(error) => issue(inventory, &relative, IssueKind::Io(error.kind())),

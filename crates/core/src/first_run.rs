@@ -1,7 +1,7 @@
 //! Setup summary for the first-run screen (meta repo: docs/p1-first-run.md).
 //! It counts inventory candidates and returns no path.
 
-use crate::adapters::{Detection, Inventory, ItemKind, RootStatus};
+use crate::adapters::{Detection, Inventory, IssueKind, ItemKind, RootStatus};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -43,14 +43,19 @@ pub fn summarize(detection: &Detection, inventory: &Inventory) -> Setup {
         skills: count(ItemKind::Skill),
         agents: count(ItemKind::Agent),
         commands: count(ItemKind::Command),
-        issues: inventory.issues.len(),
+        // A loose file in skills/ is not a skill and not a problem.
+        issues: inventory
+            .issues
+            .iter()
+            .filter(|issue| issue.kind != IssueKind::LooseSkillFile)
+            .count(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::{InventoryIssue, InventoryItem, IssueKind};
+    use crate::adapters::{InventoryIssue, InventoryItem};
     use crate::profiles::AgentId;
     use std::path::PathBuf;
 
@@ -97,6 +102,30 @@ mod tests {
         );
         let json = serde_json::to_string(&setup).unwrap_or_default();
         assert!(!json.contains("opt"));
+    }
+
+    #[test]
+    fn a_loose_skills_file_is_not_counted_as_an_issue() {
+        let detection = Detection {
+            agent: AgentId::Claude,
+            binary: None,
+            config_root: RootStatus::Present,
+        };
+        let inventory = Inventory {
+            root_status: RootStatus::Present,
+            items: Vec::new(),
+            issues: vec![
+                InventoryIssue {
+                    relative_path: PathBuf::from("skills/LICENSE.md"),
+                    kind: IssueKind::LooseSkillFile,
+                },
+                InventoryIssue {
+                    relative_path: PathBuf::from("skills/x"),
+                    kind: IssueKind::MissingSkillManifest,
+                },
+            ],
+        };
+        assert_eq!(summarize(&detection, &inventory).issues, 1);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
     profiles::{run_in, ProfileState},
 };
 use seiri_core::{
-    activation_apply::{self, ActivationError, PreparedView},
+    activation_apply::{self, ActivationError, ProjectPreview},
     project_store::{ProjectStore, ProjectSummary},
 };
 use serde::Serialize;
@@ -184,7 +184,7 @@ pub async fn preview_project_activation(
     activation: tauri::State<'_, ActivationState>,
     project: String,
     name: String,
-) -> Result<PreparedView, String> {
+) -> Result<ProjectPreview, String> {
     let roots = roots(&app)?;
     let cache = Arc::clone(&activation.0);
     run_in(&state, None, move |_, projects| {
@@ -197,7 +197,10 @@ pub async fn preview_project_activation(
             &roots.claude,
             &name,
         );
-        cache.replace(draft).map_err(|error| error.to_string())
+        cache
+            .replace(draft)
+            .map(|view| ProjectPreview::new(&name, view))
+            .map_err(|error| error.to_string())
     })
     .await
 }

@@ -8,6 +8,7 @@ export type Rule =
   | "config-root"
   | "broken-link"
   | "inventory"
+  | "loose-skill-file"
   | "front-matter"
   | "duplicate-name"
   | "large-instructions"
@@ -49,7 +50,12 @@ export const ruleText: Record<Rule, { title: string; detail: string }> = {
   inventory: {
     title: "Entry not checked",
     detail:
-      "Doctor did not read this entry: an unexpected file type, a skill folder without SKILL.md, a file that is too large, a protected name, a link to a network target or a read error.",
+      "Doctor did not read this entry: an unexpected file type (such as a socket), a skill folder without SKILL.md, a file that is too large, a protected name, a link to a network target or a read error.",
+  },
+  "loose-skill-file": {
+    title: "Loose file in skills/",
+    detail:
+      "Skills are folders with a SKILL.md. This file is not a skill, so Seiri ignores it. Nothing is wrong; move it into a skill folder if it belongs to one.",
   },
   "front-matter": {
     title: "Front matter missing or not closed",

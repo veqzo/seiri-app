@@ -5,6 +5,7 @@ use crate::profiles::{run, ProfileState};
 use crate::tray::{self, Entry, Event, Inputs, Navigation, Target};
 use seiri_core::{activation_apply, session_detect, token_estimate};
 use tauri::{
+    image::Image,
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Manager,
@@ -19,10 +20,36 @@ struct Snapshot {
     sessions: session_detect::SessionScan,
 }
 
+/// Black glyph on a transparent background: the light parts of the app icon
+/// become opaque, the dark tile and the corners become transparent. macOS
+/// tints a template image for the light and dark menu bar.
+fn template_rgba(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|pixel| {
+            let [red, green, blue, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]].map(u32::from);
+            let light = (red * 299 + green * 587 + blue * 114) / 1000;
+            [0, 0, 0, (light * alpha / 255) as u8]
+        })
+        .collect()
+}
+
+fn tray_icon(app: &AppHandle) -> Option<Image<'static>> {
+    let icon = app.default_window_icon()?;
+    if cfg!(target_os = "macos") {
+        return Some(Image::new_owned(
+            template_rgba(icon.rgba()),
+            icon.width(),
+            icon.height(),
+        ));
+    }
+    // Windows: the colored icon stays readable on a light and a dark taskbar.
+    Some(icon.clone().to_owned())
+}
+
 /// Creates the tray with a placeholder menu, then fills it. A tray that cannot be
 /// created leaves the app fully usable without it.
 pub fn install(app: &AppHandle) {
-    let Some(icon) = app.default_window_icon().cloned() else {
+    let Some(icon) = tray_icon(app) else {
         return;
     };
     let placeholder = build_menu(
@@ -39,6 +66,7 @@ pub fn install(app: &AppHandle) {
         .icon(icon)
         .tooltip("Seiri")
         .menu(&menu)
+        .icon_as_template(cfg!(target_os = "macos"))
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| handle(app, event.id().as_ref()))
         .build(app);
@@ -171,5 +199,22 @@ fn show_main(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_template_keeps_the_light_glyph_and_drops_the_dark_tile() {
+        let glyph = [255, 255, 255, 255];
+        let tile = [23, 24, 27, 255];
+        let corner = [0, 0, 0, 0];
+        let out = template_rgba(&[glyph, tile, corner].concat());
+        assert_eq!(out[..3], [0, 0, 0]);
+        assert_eq!(out[3], 255);
+        assert!(out[7] < 30);
+        assert_eq!(out[11], 0);
     }
 }

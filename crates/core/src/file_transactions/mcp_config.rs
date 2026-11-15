@@ -83,6 +83,7 @@ impl FileTransactions {
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
+        self.refuse_antigravity_state()?;
         check()?;
         match self.seiri.remove_file(KEY_MARKER) {
             Ok(()) => Ok(()),
@@ -93,6 +94,18 @@ impl FileTransactions {
 
     pub(crate) fn refuse_codex_state(&self) -> Result<(), TransactionError> {
         match self.seiri.symlink_metadata("codex-activation-state.json") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(TransactionError::Unavailable),
+            Ok(_) => Err(TransactionError::RecoveryRequired),
+        }
+    }
+
+    /// Reserved for future Antigravity ownership; its contents are never opened.
+    pub(crate) fn refuse_antigravity_state(&self) -> Result<(), TransactionError> {
+        match self
+            .seiri
+            .symlink_metadata("antigravity-activation-state.json")
+        {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(TransactionError::Unavailable),
             Ok(_) => Err(TransactionError::RecoveryRequired),

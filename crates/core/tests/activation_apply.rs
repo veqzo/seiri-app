@@ -80,6 +80,46 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn instruction_sections_filter_restore_and_block_invalid_or_foreign_markers() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.profile("b", "instructions='second'");
+    f.file("seiri/library/instructions/first.md", "common\r\n<!-- seiri:agent=claude -->\nClaude\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nCodex\n<!-- /seiri -->\nend");
+    f.file("seiri/library/instructions/second.md", "other");
+    f.file("claude/CLAUDE.md", "foreign");
+    f.apply("a");
+    assert_eq!(f.bytes("claude/CLAUDE.md"), b"common\r\nClaude\nend");
+    f.apply("b");
+    f.apply("a");
+    assert_eq!(f.bytes("claude/CLAUDE.md"), b"common\r\nClaude\nend");
+    f.file(
+        "seiri/library/instructions/second.md",
+        "<!--seiri:agent=codex -->\nunsafe",
+    );
+    let draft = f.draft("b");
+    assert!(!draft.view.blockers.is_empty());
+    assert!(draft.plan.is_none());
+    assert_eq!(f.bytes("claude/CLAUDE.md"), b"common\r\nClaude\nend");
+
+    let other = Fixture::new();
+    other.profile("a", "instructions='first'");
+    other.file("seiri/library/instructions/first.md", "safe");
+    for foreign in [
+        b"<!-- seiri:agent=codex -->".as_slice(),
+        b"<!-- /seiri -->",
+        b"<!--seiri:agent=codex -->",
+        b"prefix <!--\t/\tseiri -->",
+        b"\xff",
+    ] {
+        other.file("claude/CLAUDE.md", foreign);
+        let draft = other.draft("a");
+        assert!(!draft.view.blockers.is_empty());
+        assert!(draft.plan.is_none());
+        assert_eq!(other.bytes("claude/CLAUDE.md"), foreign);
+    }
+}
+
+#[test]
 fn switches_a_b_a_and_restores_foreign_baselines_and_unrelated_files() {
     let f = Fixture::new();
     f.profile("a", "commands=['alpha']\ninstructions='first'");

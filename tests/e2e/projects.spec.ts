@@ -23,6 +23,7 @@ async function desktop(page: Page, mode: "normal" | "pending" | "blocked" | "mal
       switch (command) {
         case "list_profiles": return { profiles: [profile(args.project ? "project" : "global")], skipped: 0 };
         case "list_library": return { items: [], rejected: 0 };
+        case "load_profile_references": return { targets: ["claude"], skills: [], agents: [], commands: [], mcp: [], instructions: null };
         case "estimate_profile_tokens": return { startup: args.project ? 1000 : 234, onCall: 10, mcpServers: 0, missing: 0 };
         case "list_projects": return { projects: registered ? [project()] : [], skipped: 0, globalProfile: "base", globalPending: false };
         case "register_project": registered = true; return project();
@@ -97,6 +98,17 @@ test("registers a project, shows the token sum, warns about shadowing, activates
   const calls = await page.evaluate(() => (window as unknown as { calls: { command: string; args: Record<string, unknown> }[] }).calls);
   expect(calls.filter((call) => call.command === "list_profiles" && call.args.project === id).length).toBeGreaterThan(0);
   expect(calls.some((call) => call.command === "apply_profile_activation")).toBe(false);
+});
+
+test("project editor keeps target agents fixed to Claude Code", async ({ page }) => {
+  await desktop(page);
+  await addProject(page);
+  await page.getByRole("button", { name: "Edit contents" }).click();
+  await expect(page.getByRole("checkbox", { name: "Claude Code" })).toBeChecked();
+  for (const name of ["Claude Code", "Codex", "Antigravity"]) {
+    await expect(page.getByRole("checkbox", { name })).toBeDisabled();
+  }
+  await expect(page.getByText("Project profiles target Claude Code.")).toBeVisible();
 });
 
 test("a blocked project plan shows the blockers and no activate button", async ({ page }) => {

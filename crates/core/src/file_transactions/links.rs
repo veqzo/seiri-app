@@ -44,6 +44,9 @@ impl FileTransactions {
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
+        if bytes != expected.as_deref() {
+            return Err(TransactionError::Conflict);
+        }
         let skills = child(&self.claude, "skills", bytes.is_some())?;
         self.write_link_at(&skills, name, bytes, expected)
     }
@@ -54,26 +57,8 @@ impl FileTransactions {
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
-        let id = bytes
-            .map(|bytes| snapshot_id(bytes).ok_or(TransactionError::Invalid))
-            .transpose()?;
-        let snapshot = Path::new("skills").join(name);
-        if let Some(id) = id {
-            // The snapshot must exist as a real folder before the old link goes.
-            safe_fs::open_dir(&self.seiri, &Path::new("active").join(id).join(&snapshot))
-                .map_err(unavailable)?;
-        }
-        if self.read_link_at(skills, name)? != *expected {
+        if bytes != expected.as_deref() || self.read_link_at(skills, name)? != *expected {
             return Err(TransactionError::Conflict);
-        }
-        match skill_link::inspect_at(skills, name).map_err(unavailable)? {
-            LinkState::Link(_) => skill_link::remove_at(skills, name).map_err(unavailable)?,
-            LinkState::Missing => {}
-            LinkState::Other => return Err(TransactionError::Conflict),
-        }
-        if let Some(id) = id {
-            skill_link::create_at(skills, name, &self.active.join(id).join(&snapshot))
-                .map_err(unavailable)?;
         }
         Ok(())
     }

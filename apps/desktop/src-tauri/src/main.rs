@@ -6,6 +6,7 @@
 mod activation;
 #[cfg(feature = "activation-smoke")]
 mod activation_smoke;
+mod codex_activation;
 mod doctor;
 mod first_run;
 mod library;
@@ -64,6 +65,11 @@ fn main() {
             activation::undo_profile_activation,
             activation::recover_profile_activation,
             activation::release_mcp_ownership,
+            codex_activation::preview_codex_activation,
+            codex_activation::apply_codex_activation,
+            codex_activation::undo_codex_activation,
+            codex_activation::recover_codex_activation,
+            codex_activation::release_codex_mcp_ownership,
             doctor::run_doctor,
             first_run::detect_setup,
             library::list_library,

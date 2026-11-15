@@ -98,11 +98,31 @@ impl ProfileStore {
         expected: &ProfileReferences,
         references: &ProfileReferences,
     ) -> Result<ProfileSummary, StoreError> {
+        self.save_edit(name, expected, references, None)
+    }
+
+    pub fn save_edit(
+        &self,
+        name: &str,
+        expected: &ProfileReferences,
+        references: &ProfileReferences,
+        targets: Option<(&[AgentId], &[AgentId])>,
+    ) -> Result<ProfileSummary, StoreError> {
         let mut document = self.load(name)?;
-        if &document.summary().references() != expected {
+        if &document.summary().references() != expected
+            || targets.is_some_and(|(old, _)| document.summary().targets != old)
+        {
             return Err(StoreError::Conflict);
         }
         let original = document.to_toml();
+        if let Some((_, updated)) = targets {
+            if self.scope() == Scope::Project && updated != [AgentId::Claude] {
+                return Err(StoreError::InvalidProfile);
+            }
+            document
+                .set_targets(updated)
+                .map_err(|_| StoreError::InvalidProfile)?;
+        }
         document
             .set_references(references)
             .map_err(|_| StoreError::InvalidProfile)?;

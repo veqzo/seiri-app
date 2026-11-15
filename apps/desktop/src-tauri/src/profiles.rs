@@ -1,6 +1,6 @@
 use seiri_core::{
     profile_store::ProfileStore,
-    profiles::{ProfileReferences, ProfileSummary},
+    profiles::{AgentId, ProfileReferences, ProfileSummary},
     project_store::ProjectStore,
 };
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,7 @@ pub(crate) async fn run_in<T: Send + 'static>(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct References {
+    targets: Vec<String>,
     #[serde(default)]
     mcp: Vec<String>,
     skills: Vec<String>,
@@ -101,9 +102,16 @@ pub struct References {
     commands: Vec<String>,
     instructions: Option<String>,
 }
-impl From<ProfileReferences> for References {
-    fn from(value: ProfileReferences) -> Self {
+impl From<ProfileSummary> for References {
+    fn from(summary: ProfileSummary) -> Self {
+        let targets = summary
+            .targets
+            .iter()
+            .map(|target| target.as_str().to_owned())
+            .collect();
+        let value = summary.references();
         Self {
+            targets,
             mcp: value.mcp,
             skills: value.skills,
             agents: value.agents,
@@ -133,7 +141,7 @@ pub async fn load_profile_references(
     run_in(&state, project, move |store, _| {
         store
             .load(&name)
-            .map(|document| document.summary().references().into())
+            .map(|document| document.summary().clone().into())
             .map_err(|error| error.to_string())
     })
     .await
@@ -177,8 +185,21 @@ pub async fn save_profile_references(
     references: References,
 ) -> Result<Summary, String> {
     run_in(&state, project, move |store, _| {
+        let parse = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| AgentId::parse(value).ok_or_else(|| "Invalid target agent".to_owned()))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let old_targets = parse(&expected.targets)?;
+        let new_targets = parse(&references.targets)?;
         store
-            .save_references(&name, &expected.into(), &references.into())
+            .save_edit(
+                &name,
+                &expected.into(),
+                &references.into(),
+                Some((&old_targets, &new_targets)),
+            )
             .map(Summary::from)
             .map_err(|error| error.to_string())
     })

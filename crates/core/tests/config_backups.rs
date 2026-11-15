@@ -22,8 +22,12 @@ fn context() -> ConfigBackupContext<'static> {
 }
 
 #[test]
-fn both_targets_and_sides_round_trip_without_exposing_config_bytes() {
-    for target in [ConfigBackupTarget::ClaudeMcp, ConfigBackupTarget::CodexMcp] {
+fn all_targets_and_sides_round_trip_without_exposing_config_bytes() {
+    for target in [
+        ConfigBackupTarget::ClaudeMcp,
+        ConfigBackupTarget::CodexMcp,
+        ConfigBackupTarget::AntigravityMcp,
+    ] {
         for side in [ConfigBackupSide::Before, ConfigBackupSide::After] {
             let context = ConfigBackupContext {
                 target,
@@ -43,6 +47,35 @@ fn both_targets_and_sides_round_trip_without_exposing_config_bytes() {
                 context.seal(&KEY, FAKE_CONFIG).unwrap().as_slice(),
                 "each seal needs fresh OS randomness"
             );
+        }
+    }
+}
+
+#[test]
+fn target_tags_are_mutually_authenticated() {
+    let targets = [
+        ConfigBackupTarget::ClaudeMcp,
+        ConfigBackupTarget::CodexMcp,
+        ConfigBackupTarget::AntigravityMcp,
+    ];
+    for source in targets {
+        let sealed = ConfigBackupContext {
+            target: source,
+            ..context()
+        }
+        .seal(&KEY, FAKE_CONFIG)
+        .unwrap();
+        for target in targets {
+            if source != target {
+                assert_eq!(
+                    ConfigBackupContext {
+                        target,
+                        ..context()
+                    }
+                    .open(&KEY, &sealed),
+                    Err(BackupKeyError)
+                );
+            }
         }
     }
 }
@@ -94,7 +127,11 @@ fn corruption_truncation_extension_and_legacy_magic_fail_closed() {
     assert_eq!(context.open(&KEY, &extended), Err(BackupKeyError));
     let mut legacy = sealed.to_vec();
     legacy[..9].copy_from_slice(b"SEIRI-BK1");
-    for target in [ConfigBackupTarget::ClaudeMcp, ConfigBackupTarget::CodexMcp] {
+    for target in [
+        ConfigBackupTarget::ClaudeMcp,
+        ConfigBackupTarget::CodexMcp,
+        ConfigBackupTarget::AntigravityMcp,
+    ] {
         assert_eq!(
             ConfigBackupContext { target, ..context }.open(&KEY, &legacy),
             Err(BackupKeyError)
@@ -128,6 +165,27 @@ fn envelope_interoperates_with_the_documented_binary_aad() {
     // Independent literal for ADR 0029: domain, target, UTF-8 length and bytes,
     // little-endian index, side. Not produced by the implementation's encoder.
     let aad = b"seiri-backup-v2\0\x02\x05\0\0\0\0\0\0\0tx|\xc3\xa9\x02\x01\0\0\0\0\0\0\x01";
+    let tag_start = sealed.len() - 16;
+    let mut plain = Zeroizing::new(sealed[33..tag_start].to_vec());
+    XChaCha20Poly1305::new((&KEY).into())
+        .decrypt_in_place_detached(
+            XNonce::from_slice(&sealed[9..33]),
+            aad,
+            &mut plain,
+            Tag::from_slice(&sealed[tag_start..]),
+        )
+        .unwrap();
+    assert_eq!(plain.as_slice(), FAKE_CONFIG);
+}
+
+#[test]
+fn antigravity_envelope_uses_documented_target_tag() {
+    let context = ConfigBackupContext {
+        target: ConfigBackupTarget::AntigravityMcp,
+        ..context()
+    };
+    let sealed = context.seal(&KEY, FAKE_CONFIG).unwrap();
+    let aad = b"seiri-backup-v2\0\x03\x05\0\0\0\0\0\0\x001-2-3\x04\0\0\0\0\0\0\0\0";
     let tag_start = sealed.len() - 16;
     let mut plain = Zeroizing::new(sealed[33..tag_start].to_vec());
     XChaCha20Poly1305::new((&KEY).into())

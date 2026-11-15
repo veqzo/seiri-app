@@ -28,7 +28,7 @@ async function desktop(page: Page, options: Options = {}) {
       profiles: [] as unknown[],
       failMcp: options.failMcpOnce ?? false,
       loseSave: options.loseSaveOnce ?? false,
-      references: JSON.stringify({ mcp: [], skills: [], agents: [], commands: [], instructions: null }),
+      references: JSON.stringify({ targets: ["claude"], mcp: [], skills: [], agents: [], commands: [], instructions: null }),
     };
     const report = { imported: 0, conflicts: 0, rejected: 0, failed: 0, sourceMissing: false };
     root.isTauri = true;
@@ -133,8 +133,9 @@ test("first run imports the setup into one standard profile", async ({ page }) =
   ]);
   expect(log.find((call) => call.command === "save_profile_references")?.args).toEqual({
     name: "standard",
-    expected: { mcp: [], skills: [], agents: [], commands: [], instructions: null },
+    expected: { targets: ["claude"], mcp: [], skills: [], agents: [], commands: [], instructions: null },
     references: {
+      targets: ["claude"],
       mcp: ["github"],
       skills: ["review"],
       agents: ["planner"],

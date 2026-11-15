@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-apply-codex-activation"
+description = "Enables the apply_codex_activation command without any pre-configured scope."
+commands.allow = ["apply_codex_activation"]
+
+[[permission]]
+identifier = "deny-apply-codex-activation"
+description = "Denies the apply_codex_activation command without any pre-configured scope."
+commands.deny = ["apply_codex_activation"]

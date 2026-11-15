@@ -1,7 +1,7 @@
 //! All file I/O stays in synthetic temporary roots.
 use seiri_core::{
     profile_store::{ProfileStore, StoreError},
-    profiles::Scope,
+    profiles::{AgentId, Scope},
     project_store::ProjectStore,
 };
 use std::{
@@ -62,6 +62,33 @@ fn backup_files(seiri: &Path, id: &str) -> Vec<PathBuf> {
         .map(|entry| entry.unwrap().path().join("projects").join(id))
         .filter(|path| path.exists())
         .collect()
+}
+
+#[test]
+fn project_target_edit_rejects_other_agents_without_writing() {
+    let fixture = Fixture::new();
+    let project = fixture.store().register(&fixture.folder("app")).unwrap();
+    let profiles = fixture.store().profiles(&project.id).unwrap();
+    profiles.create("dev").unwrap();
+    let before = profiles.load("dev").unwrap();
+    let references = before.summary().references();
+    for targets in [
+        &[AgentId::Codex][..],
+        &[AgentId::Claude, AgentId::Codex],
+        &[AgentId::Antigravity],
+    ] {
+        assert!(matches!(
+            profiles.save_edit(
+                "dev",
+                &references,
+                &references,
+                Some((&[AgentId::Claude], targets))
+            ),
+            Err(StoreError::InvalidProfile)
+        ));
+        assert_eq!(profiles.load("dev").unwrap().to_toml(), before.to_toml());
+    }
+    assert!(backup_files(&fixture.seiri(), &project.id).is_empty());
 }
 
 #[test]

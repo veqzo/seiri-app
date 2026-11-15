@@ -157,6 +157,8 @@ pub enum TransactionError {
     Invalid,
     Limit,
     Conflict,
+    SkillLinkUnavailable,
+    SkillLinkRecovery,
     Unavailable,
     RecoveryRequired,
     NoChanges,
@@ -169,6 +171,8 @@ impl std::fmt::Display for TransactionError {
             Self::Invalid => "The file transaction contains an invalid or unsafe target.",
             Self::Limit => "The file transaction exceeds its file or size limit.",
             Self::Conflict => "An agent file changed. Rebuild the plan before trying again.",
+            Self::SkillLinkUnavailable => "Changes to existing skill links are temporarily unavailable. New skills use copies; existing links remain unchanged.",
+            Self::SkillLinkRecovery => "This pending transaction contains a skill link change that cannot currently be recovered safely. Its files and backup remain in place.",
             Self::Unavailable => "The file transaction is unavailable. Check local permissions and free space.",
             Self::RecoveryRequired => "A pending file transaction needs recovery. Keep its local backup and resolve recovery before retrying.",
             Self::NoChanges => "The file transaction has no changes to apply.",
@@ -301,6 +305,7 @@ impl FileTransactions {
         }
         validate_changes(&changes)?;
         self.check_scope(&changes)?;
+        guard_link_changes(&changes)?;
         if changes
             .iter()
             .all(|change| change.expected == change.replacement)
@@ -471,6 +476,57 @@ impl FileTransactions {
         if !self.matches_pending(&pending) {
             return Err(TransactionError::RecoveryRequired);
         }
+        // Check every link before even cleaning transaction temporaries: a rollback
+        // requiring a link mutation cannot be performed safely yet.
+        let pending_archive = self
+            .archive(&pending.id, false)
+            .map_err(|_| TransactionError::RecoveryRequired)?;
+        // Finalized global Claude recovery only removes the Seiri pending pointer;
+        // it does not inspect or change agent links or temporary files.
+        let already_completed = marker(&pending_archive.record, "completed")?;
+        let already_rolled_back = marker(&pending_archive.record, "rolled-back")?;
+        if already_completed && already_rolled_back {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        if self.codex.is_some()
+            && !self.detached_codex()
+            && already_completed
+            && pending_archive
+                .manifest
+                .entries
+                .iter()
+                .any(|entry| is_skill_link(&entry.target))
+        {
+            let (_, changes) = self
+                .load_with(&pending.id, skip_mcp)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            self.check_scope(&changes)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            self.ensure_codex_temporary_absent(&pending.id)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            let result = TransactionRecord {
+                id: pending.id,
+                files: changes.len(),
+            };
+            self.clear_pending()?;
+            return Ok(Recovery::Completed(result));
+        }
+        let finalized_global = self.codex.is_none()
+            && self.project.is_none()
+            && (already_completed || already_rolled_back);
+        if !finalized_global
+            && pending_archive
+                .manifest
+                .entries
+                .iter()
+                .any(|entry| is_skill_link(&entry.target))
+        {
+            let (_, pending_changes) = self
+                .load_with(&pending.id, skip_mcp)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            self.guard_link_rollback(&pending_changes)
+                .map_err(link_recovery_error)?;
+        }
         if self.codex.is_some() {
             let archive = self
                 .archive(&pending.id, false)
@@ -512,6 +568,10 @@ impl FileTransactions {
             self.clear_pending()?;
             return Ok(Recovery::Completed(result));
         }
+        if rolled_back && finalized_global {
+            self.clear_pending()?;
+            return Ok(Recovery::RolledBack(result));
+        }
         self.rollback(&changes)
             .map_err(|_| TransactionError::RecoveryRequired)?;
         if !marker(&record, "rolled-back")? {
@@ -552,6 +612,34 @@ impl FileTransactions {
 
     pub(crate) fn has_pending(&self) -> Result<bool, TransactionError> {
         self.pending().map(|pending| pending.is_some())
+    }
+
+    /// Classify a pending link rollback without reading encrypted configuration sides.
+    pub(crate) fn pending_link_recovery_blocked(&self) -> Result<bool, TransactionError> {
+        let Some(pending) = self.pending()? else {
+            return Ok(false);
+        };
+        if !self.matches_pending(&pending) {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let archive = self.archive(&pending.id, false)?;
+        let completed = marker(&archive.record, "completed")?;
+        let rolled_back = marker(&archive.record, "rolled-back")?;
+        if completed && rolled_back {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        if completed || (rolled_back && self.codex.is_none() && self.project.is_none()) {
+            return Ok(false);
+        }
+        for (index, entry) in archive.manifest.entries.iter().enumerate() {
+            if is_skill_link(&entry.target)
+                && archive.side(index, true, &entry.target)?
+                    != archive.side(index, false, &entry.target)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// True when the pending record has an encrypted `mcpConfig` side and the
@@ -681,6 +769,7 @@ impl FileTransactions {
         replace_file(&parent, name, bytes, guard)
     }
     fn rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
+        self.guard_link_rollback(changes)?;
         // Check all targets before any restoration; unknown edits must not be overwritten.
         for change in changes {
             if !known(change, &Zeroizing::new(self.read(&change.target)?)) {
@@ -696,6 +785,20 @@ impl FileTransactions {
                 return Err(TransactionError::Conflict);
             }
             self.write(&change.target, change.expected.as_deref(), &current)?;
+        }
+        Ok(())
+    }
+    fn guard_link_rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
+        // Conservatively block every journal that could need a link change.
+        // Checking the live entry here would race a later replacement.
+        guard_link_changes(changes)?;
+        for change in changes
+            .iter()
+            .filter(|change| is_skill_link(&change.target))
+        {
+            if self.read(&change.target)? != change.expected {
+                return Err(TransactionError::Conflict);
+            }
         }
         Ok(())
     }
@@ -863,6 +966,31 @@ fn marker(dir: &Dir, name: &str) -> Result<bool, TransactionError> {
         _ => Err(TransactionError::RecoveryRequired),
     }
 }
+fn is_skill_link(target: &TargetFile) -> bool {
+    matches!(
+        target,
+        TargetFile::SkillLink { .. } | TargetFile::CodexSkillLink { .. }
+    )
+}
+
+pub(crate) fn guard_link_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
+    if changes
+        .iter()
+        .any(|change| is_skill_link(&change.target) && change.expected != change.replacement)
+    {
+        return Err(TransactionError::SkillLinkUnavailable);
+    }
+    Ok(())
+}
+
+fn link_recovery_error(error: TransactionError) -> TransactionError {
+    if error == TransactionError::SkillLinkUnavailable {
+        TransactionError::SkillLinkRecovery
+    } else {
+        TransactionError::RecoveryRequired
+    }
+}
+
 pub(crate) fn validate_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
     if changes.len() > MAX_FILES {
         return Err(TransactionError::Limit);
@@ -919,6 +1047,8 @@ fn validate_paths(paths: &[PathBuf]) -> Result<(), TransactionError> {
 mod archive;
 mod codex;
 pub use codex::CodexProfileRoots;
+mod antigravity;
+pub use antigravity::AntigravityRoots;
 pub(crate) use codex::SkillRootBinding;
 mod fs_ops;
 mod links;

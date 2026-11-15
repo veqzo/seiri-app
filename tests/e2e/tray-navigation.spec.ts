@@ -4,12 +4,13 @@ type Target = { kind: "profile"; name: string } | { kind: "doctor" };
 
 async function desktop(page: Page, first: Target | null) {
   await page.addInitScript((first) => {
-    const summaries = ["backend", "docs"].map((name) => ({ name, scope: "global", targets: ["claude"], skills: 1, agents: 0, commands: 0, instructions: 0, mcp: 0 }));
-    const root = window as unknown as { isTauri: boolean; pending: unknown; takes: number; previews: string[]; __TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> } };
+    const summaries = ["backend", "docs", "codex"].map((name) => ({ name, scope: "global", targets: [name === "codex" ? "codex" : "claude"], skills: 1, agents: 0, commands: 0, instructions: 0, mcp: 0 }));
+    const root = window as unknown as { isTauri: boolean; pending: unknown; takes: number; previews: string[]; codexPreviews: string[]; __TAURI_INTERNALS__: { invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> } };
     root.isTauri = true;
     root.pending = first;
     root.takes = 0;
     root.previews = [];
+    root.codexPreviews = [];
     root.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
       if (command === "take_tray_navigation") {
         root.takes += 1;
@@ -25,6 +26,10 @@ async function desktop(page: Page, first: Target | null) {
         root.previews.push(String(args.name));
         return { profile: args.name, toolRulesDeferred: false, rows: [] };
       }
+      if (command === "preview_codex_activation") {
+        root.codexPreviews.push(String(args.name));
+        return { profile: args.name, rows: [], toolRulesDeferred: false, codexHome: "/example/.codex", codexHomeSource: "default", activation: { token: null, activeProfile: null, undoTransaction: null, recoveryRequired: false, mcpRelease: false, blockers: [], changes: [], settings: [], mcp: [], managedFiles: 0, runningSessions: 0, sessionsUnverified: false } };
+      }
       throw new Error(`Unexpected command: ${command}`);
     } };
   }, first);
@@ -37,6 +42,17 @@ test("a tray profile request opens that profile's activation preview", async ({ 
   await expect(page.locator(".activation-preview .activation-profile").first()).toHaveText(/^docs/);
   expect(await page.evaluate(() => (window as unknown as { previews: string[] }).previews)).toEqual(["docs"]);
   await expect(page.getByRole("button", { name: /^Activate|^Apply/ })).toHaveCount(0);
+});
+
+test("a Codex-only tray request uses the Codex preview", async ({ page }) => {
+  await desktop(page, { kind: "profile", name: "codex" });
+  await expect(page.getByRole("heading", { name: "Activation preview" })).toBeVisible();
+  await expect(page.getByText("Codex home:", { exact: false })).toContainText("/example/.codex");
+  const calls = await page.evaluate(() => {
+    const root = window as unknown as { previews: string[]; codexPreviews: string[] };
+    return { claude: root.previews, codex: root.codexPreviews };
+  });
+  expect(calls).toEqual({ claude: [], codex: ["codex"] });
 });
 
 test("a tray Doctor request opens the Doctor view", async ({ page }) => {

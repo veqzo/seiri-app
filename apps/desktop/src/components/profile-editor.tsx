@@ -11,6 +11,7 @@ import {
 import { storageError, type ProfileSummary } from "@/lib/profiles";
 
 interface References {
+  targets: string[];
   mcp: string[];
   skills: string[];
   agents: string[];
@@ -177,6 +178,21 @@ export function ProfileEditor({
           </Button>
         </div>
       )}
+      {draft && (
+        <fieldset disabled={saving || !!project}>
+          <legend>Target agents</legend>
+          {[["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"]].map(([id, label]) => (
+            <label key={id}>
+              <input type="checkbox" checked={draft.targets.includes(id)} onChange={() => setDraft((current) => {
+                if (!current) return current;
+                const targets = current.targets.includes(id) ? current.targets.filter((target) => target !== id) : [...current.targets, id];
+                return targets.length ? { ...current, targets } : current;
+              })} /> {label}
+            </label>
+          ))}
+          {project && <p>Project profiles target Claude Code.</p>}
+        </fieldset>
+      )}
       <div className="editor-layout">
         <div
           className="editor-items"
@@ -268,8 +284,7 @@ export function ProfileEditor({
           <p aria-live="polite">{total} items selected</p>
           <p className="profile-notice">The token estimate (≈) for the saved profile appears in the profile view.</p>
           <p className="profile-notice">
-            Settings and target agents stay unchanged. A backup is created
-            before saving.
+            Settings stay unchanged. A backup is created before saving.
           </p>
           {library.items.length === 0 && !library.loading && (
             <p className="profile-notice">

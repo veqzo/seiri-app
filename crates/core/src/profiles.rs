@@ -36,7 +36,7 @@ impl AgentId {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
@@ -127,6 +127,38 @@ pub struct ProfileDocument {
 }
 
 impl ProfileDocument {
+    /// Update targets without changing other profile fields.
+    pub fn set_targets(&mut self, targets: &[AgentId]) -> Result<(), ProfileError> {
+        if self.summary.targets == targets {
+            return Ok(());
+        }
+        if targets.len() > 3 {
+            return Err(ProfileError::InvalidField(ProfileField::Targets));
+        }
+        let mut document = self.document.clone();
+        let mut array = document["targets"].as_array().cloned().unwrap_or_default();
+        let old = array.clone();
+        array.clear();
+        for target in targets {
+            if let Some(value) = old
+                .iter()
+                .find(|value| value.as_str() == Some(target.as_str()))
+            {
+                array.push_formatted(value.clone());
+            } else {
+                array.push(target.as_str());
+            }
+        }
+        let mut value = Value::Array(array);
+        if let Some(old) = document.get("targets").and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
+        }
+        document["targets"] = Item::Value(value);
+        let updated = Self::parse(&document.to_string())?;
+        *self = updated;
+        Ok(())
+    }
+
     pub fn create(name: &str, scope: Scope, targets: &[AgentId]) -> Result<Self, ProfileError> {
         // Bound caller data before allocating TOML values. At most four unique
         // agent IDs exist; parse() applies the remaining contract validation.

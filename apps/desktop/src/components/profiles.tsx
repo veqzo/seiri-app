@@ -98,6 +98,8 @@ export function Profiles({
   const estimate = useTokenEstimate(available ? selected : null, project?.id);
   const Heading = project ? "h2" : "h1";
   const busy = loading || saving;
+  const previewTargets = model.profiles.find((profile) => profile.name === previewName)?.targets;
+  const canPreview = (targets: string[]) => targets.length === 1 && (targets[0] === "claude" || (!project && targets[0] === "codex"));
 
   useLayoutEffect(() => {
     if (!previewName && restorePreviewFocus.current) {
@@ -310,8 +312,10 @@ export function Profiles({
             <h2>Profile storage unavailable</h2>
             <p>Retry loading before you change a profile.</p>
           </div>
+        ) : previewName && (!previewTargets || !canPreview(previewTargets)) ? (
+          <div className="empty-state"><p>Activation is unavailable for these target agents.</p><Button onClick={() => { setPreviewName(null); onEditingChange(false); }}>Close</Button></div>
         ) : previewName ? (
-          <ActivationPreview name={previewName} project={project} onClose={() => {
+          <ActivationPreview name={previewName} project={project} agent={previewTargets?.[0] === "codex" ? "codex" : "claude"} onClose={() => {
             restorePreviewFocus.current = true;
             setPreviewName(null);
             onEditingChange(false);
@@ -327,7 +331,7 @@ export function Profiles({
                 <Button
                   ref={previewButton}
                   variant="outline"
-                  disabled={busy}
+                  disabled={busy || !canPreview(selected.targets)}
                   onClick={() => {
                     setMessage("");
                     setPreviewName(selected.name);
@@ -363,6 +367,7 @@ export function Profiles({
                 </Button>
               </div>
             </div>
+            {!canPreview(selected.targets) && <p className="profile-notice">Activation is unavailable for these target agents.</p>}
             <dl className="profile-facts">
               <div>
                 <dt>Target agents</dt>

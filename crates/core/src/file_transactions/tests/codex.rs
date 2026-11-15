@@ -192,7 +192,7 @@ fn profile_plaintext_targets_are_scoped_and_undo_together() {
 }
 
 #[test]
-fn profile_skill_link_uses_snapshot_and_rejects_foreign_entry() {
+fn profile_skill_link_creation_is_blocked_and_rejects_foreign_entry() {
     let f = Fixture::new();
     for name in ["codex", "agents-root/skills", "claude", "home"] {
         fs::create_dir_all(f.0.join(name)).unwrap();
@@ -219,15 +219,13 @@ fn profile_skill_link_uses_snapshot_and_rejects_foreign_entry() {
     let target = TargetFile::CodexSkillLink {
         name: "skill".into(),
     };
-    let record = store
-        .apply(vec![FileChange {
-            target: target.clone(),
-            expected: None,
-            replacement: Some(id.as_bytes().to_vec()),
-        }])
-        .unwrap();
-    assert_eq!(store.read(&target).unwrap(), Some(id.as_bytes().to_vec()));
-    store.undo(&record.id).unwrap();
+    let result = store.apply(vec![FileChange {
+        target: target.clone(),
+        expected: None,
+        replacement: Some(id.as_bytes().to_vec()),
+    }]);
+    assert_eq!(result.err(), Some(TransactionError::SkillLinkUnavailable));
+    assert_eq!(store.read(&target).unwrap(), None);
     fs::create_dir(f.0.join("agents-root/skills/skill")).unwrap();
     assert!(matches!(
         store.read(&target),
@@ -283,6 +281,183 @@ fn lost_key_release_rolls_back_profile_plaintext_without_reading_config() {
     assert_eq!(f.bytes("codex/config.toml"), b"after");
     assert!(!f.0.join("seiri/codex-activation-state.json").exists());
     store.release_codex_pending(true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn lost_key_release_blocks_link_journals_before_any_cleanup_or_restoration() {
+    for phase in ["pending", "completed", "released", "rolled-back", "both"] {
+        let f = Fixture::new();
+        for name in ["codex", "agents-root/skills", "claude", "home"] {
+            fs::create_dir_all(f.0.join(name)).unwrap();
+        }
+        let roots = CodexProfileRoots::capture(
+            &f.0.join("seiri"),
+            &f.0.join("codex"),
+            &f.0.join("agents-root"),
+            &f.0.join("claude"),
+            &f.0.join("home"),
+        )
+        .unwrap();
+        let vault = Arc::new(KeyVault::default());
+        let store = FileTransactions::open_codex_profile_with_keys(roots, vault.clone()).unwrap();
+        let id = unique_id();
+        store
+            .write_snapshot(
+                &id,
+                "skill",
+                &[(vec!["SKILL.md".into()], b"snapshot".to_vec())],
+            )
+            .unwrap();
+        f.file("codex/config.toml", "before");
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _ = store.apply_with(
+                vec![
+                    change(Some(b"before"), Some(b"after")),
+                    FileChange {
+                        target: TargetFile::CodexInstructions,
+                        expected: None,
+                        replacement: Some(id.as_bytes().to_vec()),
+                    },
+                    FileChange {
+                        target: TargetFile::CodexState,
+                        expected: None,
+                        replacement: Some(b"state".to_vec()),
+                    },
+                ],
+                |index| {
+                    if index == 2 {
+                        panic!("synthetic interruption")
+                    }
+                    Ok(())
+                },
+            );
+        }))
+        .is_err());
+        let pending = store.pending().unwrap().unwrap();
+        let record = f.record_path(&pending.id);
+        let manifest_path = record.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["entries"][1]["target"] =
+            serde_json::json!({"kind":"codexSkillLink", "name":"skill"});
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::os::unix::fs::symlink(
+            f.0.join("seiri/active").join(&id).join("skills/skill"),
+            f.0.join("agents-root/skills/skill"),
+        )
+        .unwrap();
+        if phase == "completed" || phase == "both" {
+            fs::write(record.join("completed"), b"1").unwrap();
+        }
+        if phase == "released" {
+            fs::write(record.join(RELEASED), b"1").unwrap();
+        }
+        if phase == "rolled-back" || phase == "both" {
+            fs::write(record.join("rolled-back"), b"1").unwrap();
+        }
+        let temporary =
+            f.0.join("codex")
+                .join(format!(".seiri-codex-{}.tmp", pending.id));
+        fs::write(&temporary, b"temporary").unwrap();
+        let pointer = f.bytes("seiri/activation-pending.json");
+        if phase == "both" {
+            assert!(store.pending_link_recovery_blocked().is_err());
+        } else {
+            assert_eq!(
+                store.pending_link_recovery_blocked().unwrap(),
+                phase != "completed"
+            );
+        }
+        if phase == "pending" {
+            f.file(
+                "seiri/profiles/demo.toml",
+                "name='demo'\nscope='global'\ntargets=['codex']\n",
+            );
+            let roots = CodexProfileRoots::capture(
+                &f.0.join("seiri"),
+                &f.0.join("codex"),
+                &f.0.join("agents-root"),
+                &f.0.join("claude"),
+                &f.0.join("home"),
+            )
+            .unwrap();
+            let preview = crate::activation_apply::prepare_codex_with_vault(
+                &crate::profile_store::ProfileStore::new(f.0.join("seiri")),
+                roots,
+                "demo",
+                crate::activation_apply::SkillMode::Copy,
+                vault.clone(),
+            );
+            assert!(preview.view.recovery_required);
+            assert!(preview.plan.is_none());
+            assert!(preview
+                .view
+                .blockers
+                .iter()
+                .any(|message| message.contains("skill link change")));
+        }
+        *vault.0.lock().unwrap() = None;
+        assert_eq!(
+            store.release_codex_pending(true),
+            Err(if phase == "both" {
+                TransactionError::RecoveryRequired
+            } else {
+                TransactionError::SkillLinkRecovery
+            }),
+            "{phase}"
+        );
+        assert_eq!(fs::read(&temporary).unwrap(), b"temporary");
+        assert_eq!(f.bytes("seiri/activation-pending.json"), pointer);
+        assert_eq!(f.bytes("codex/AGENTS.md"), id.as_bytes());
+        assert_eq!(f.bytes("codex/config.toml"), b"after");
+        assert!(fs::symlink_metadata(f.0.join("agents-root/skills/skill"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        *vault.0.lock().unwrap() = Some([9; 32]);
+        if phase == "completed" {
+            assert_eq!(
+                store.recover().err(),
+                Some(TransactionError::RecoveryRequired)
+            );
+            assert_eq!(fs::read(&temporary).unwrap(), b"temporary");
+            assert_eq!(f.bytes("seiri/activation-pending.json"), pointer);
+            fs::remove_file(&temporary).unwrap();
+            std::os::unix::fs::symlink(f.0.join("codex/AGENTS.md"), &temporary).unwrap();
+            assert_eq!(
+                store.recover().err(),
+                Some(TransactionError::RecoveryRequired)
+            );
+            assert!(fs::symlink_metadata(&temporary)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(f.bytes("seiri/activation-pending.json"), pointer);
+            fs::remove_file(&temporary).unwrap();
+            fs::rename(f.0.join("codex"), f.0.join("codex-original")).unwrap();
+            fs::create_dir(f.0.join("codex")).unwrap();
+            assert_eq!(
+                store.recover().err(),
+                Some(TransactionError::RecoveryRequired)
+            );
+            assert_eq!(f.bytes("seiri/activation-pending.json"), pointer);
+            fs::remove_dir(f.0.join("codex")).unwrap();
+            fs::rename(f.0.join("codex-original"), f.0.join("codex")).unwrap();
+            assert!(matches!(store.recover().unwrap(), Recovery::Completed(_)));
+            assert!(matches!(store.recover().unwrap(), Recovery::NothingPending));
+            assert_eq!(f.bytes("codex/AGENTS.md"), id.as_bytes());
+        } else {
+            fs::remove_file(&temporary).unwrap();
+            let expected = if phase == "both" {
+                TransactionError::RecoveryRequired
+            } else {
+                TransactionError::SkillLinkRecovery
+            };
+            assert_eq!(store.recover().err(), Some(expected));
+            assert_eq!(f.bytes("seiri/activation-pending.json"), pointer);
+        }
+    }
 }
 
 #[test]
@@ -419,6 +594,68 @@ fn coordinated_release_clears_codex_ownership_even_if_home_moved() {
         vault,
     )
     .unwrap();
+}
+
+#[test]
+fn release_paths_reject_reserved_antigravity_state_and_keep_marker() {
+    let f = Fixture::new();
+    for name in ["codex", "agents-root", "claude", "home"] {
+        fs::create_dir_all(f.0.join(name)).unwrap();
+    }
+    f.file("seiri/backup-key-in-use", "1");
+    f.file("seiri/antigravity-activation-state.json", "unknown");
+    let vault = Arc::new(KeyVault::default());
+    assert!(crate::activation_apply::release_mcp_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        true,
+        vault.clone()
+    )
+    .is_err());
+    assert!(crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents-root"),
+        &f.0.join("home"),
+        true,
+        vault
+    )
+    .is_err());
+    let codex = FileTransactions::open_codex_with_keys(
+        &f.0.join("seiri"),
+        &f.0.join("codex"),
+        Arc::new(KeyVault::default()),
+    )
+    .unwrap();
+    assert!(codex.release_codex_pending(true).is_err());
+    assert_eq!(f.bytes("seiri/backup-key-in-use"), b"1");
+    assert_eq!(
+        f.bytes("seiri/antigravity-activation-state.json"),
+        b"unknown"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn release_rejects_dangling_reserved_antigravity_state_link() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    f.file("seiri/backup-key-in-use", "1");
+    symlink(
+        "missing",
+        f.0.join("seiri/antigravity-activation-state.json"),
+    )
+    .unwrap();
+    assert!(crate::activation_apply::release_mcp_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        true,
+        Arc::new(KeyVault::default()),
+    )
+    .is_err());
+    assert_eq!(f.bytes("seiri/backup-key-in-use"), b"1");
 }
 
 #[test]

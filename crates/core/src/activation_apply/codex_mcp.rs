@@ -59,15 +59,21 @@ pub(super) fn plan(
     } else {
         None
     };
-    let foreign = codex_toml::foreign(live, old.as_deref().map(Vec::as_slice)).map_err(|_| {
-        if let Some(owned) = &previous {
-            view.blockers.push(format!(
-                "The managed Codex MCP block changed: {}.",
-                owned.names.join(", ")
-            ));
-        }
-        ActivationError::Conflict
-    })?;
+    let foreign =
+        codex_toml::foreign(live, old.as_deref().map(Vec::as_slice)).map_err(|error| {
+            if let (Some(owned), Some(block)) = (&previous, old.as_deref()) {
+                let missing =
+                    !block.is_empty() && !live.windows(block.len()).any(|bytes| bytes == block);
+                if error == codex_toml::TomlError::Drift && missing {
+                    view.mcp_drift_release = true;
+                    view.blockers.push(format!(
+                        "The managed Codex MCP block changed: {}.",
+                        owned.names.join(", ")
+                    ));
+                }
+            }
+            ActivationError::Conflict
+        })?;
     let selected: Vec<&str> = names.iter().map(String::as_str).collect();
     let conflicts = codex_toml::conflicts(&foreign, &selected);
     if !conflicts.is_empty() {

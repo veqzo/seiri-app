@@ -235,14 +235,23 @@ fn compare(
         status: Status::Blocked,
         reason: Some(Reason::SourceUnavailable),
     };
-    let source_files = match snapshot(source, Path::new(source_path), kind, budget) {
+    let mut source_files = match snapshot(source, Path::new(source_path), kind, budget) {
         Ok(files) => files,
         Err(LibraryError::Limit) => return Err(PreviewError::Limit),
         Err(_) => return Ok(row),
     };
-    if kind == Kind::Instructions && has_sections(&source_files) {
-        row.reason = Some(Reason::InstructionSections);
-        return Ok(row);
+    if kind == Kind::Instructions {
+        for (_, bytes) in &mut source_files {
+            if let Some(bytes) = bytes {
+                match crate::instruction_sections::render(bytes, AgentId::Claude) {
+                    Ok(rendered) => *bytes = rendered,
+                    Err(_) => {
+                        row.reason = Some(Reason::InstructionSections);
+                        return Ok(row);
+                    }
+                }
+            }
+        }
     }
     match snapshot(target, Path::new(target_path), kind, budget) {
         Ok(files) => {
@@ -271,7 +280,7 @@ pub(crate) fn has_sections(files: &[StagedEntry]) -> bool {
     files.iter().any(|(_, bytes)| {
         bytes
             .as_ref()
-            .is_some_and(|bytes| String::from_utf8_lossy(bytes).contains("<!-- seiri:agent="))
+            .is_some_and(|bytes| crate::instruction_sections::contains_reserved_marker(bytes))
     })
 }
 

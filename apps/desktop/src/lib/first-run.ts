@@ -54,6 +54,7 @@ export interface Choice {
 }
 
 interface References {
+  targets: string[];
   mcp: string[];
   skills: string[];
   agents: string[];
@@ -61,6 +62,7 @@ interface References {
   instructions: string | null;
 }
 const empty: References = {
+  targets: ["claude"],
   mcp: [],
   skills: [],
   agents: [],
@@ -72,6 +74,7 @@ function references(items: LibraryItem[]): References {
   const names = (kind: LibraryItem["kind"]) =>
     items.filter((item) => item.kind === kind).map((item) => item.name);
   return {
+    targets: ["claude"],
     mcp: names("mcp"),
     skills: names("skill"),
     agents: names("agent"),
@@ -104,7 +107,7 @@ async function runStep(step: Step) {
     await invoke("save_profile_references", {
       name: standardProfile,
       expected: { ...empty, ...expected, mcp: expected.mcp ?? [] },
-      references: references(listing.items),
+      references: { ...references(listing.items), targets: expected.targets },
     });
   }
 }

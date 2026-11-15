@@ -63,6 +63,15 @@ pub(crate) fn open_dir(root: &Dir, path: &Path) -> io::Result<Dir> {
 }
 
 pub(crate) fn read(root: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_zeroized(root, path, limit).map(|mut bytes| std::mem::take(&mut *bytes))
+}
+
+/// Bounded no-follow read for data that may contain secret bytes, including on error.
+pub(crate) fn read_zeroized(
+    root: &Dir,
+    path: &Path,
+    limit: usize,
+) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     for component in path.components() {
         let Component::Normal(name) = component else {
             return Err(invalid());
@@ -71,7 +80,7 @@ pub(crate) fn read(root: &Dir, path: &Path, limit: usize) -> io::Result<Vec<u8>>
             return Err(invalid());
         }
     }
-    read_checked(root, path, limit).map(|mut bytes| std::mem::take(&mut *bytes))
+    read_checked(root, path, limit)
 }
 
 /// Fixed MCP-config exception. Does not weaken the general hidden-file guard.
@@ -82,6 +91,11 @@ pub(crate) fn read_mcp_config(home: &Dir) -> io::Result<zeroize::Zeroizing<Vec<u
 /// Fixed Codex config reader; content remains zeroized on failed reads.
 pub(crate) fn read_codex_config(root: &Dir) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     read_checked(root, Path::new("config.toml"), 1024 * 1024)
+}
+
+/// Fixed Antigravity config reader; secret bytes stay in a zeroized allocation.
+pub(crate) fn read_antigravity_config(root: &Dir) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    read_checked(root, Path::new("mcp_config.json"), 1024 * 1024)
 }
 
 fn read_checked(root: &Dir, path: &Path, limit: usize) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {

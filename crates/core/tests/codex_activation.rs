@@ -1,7 +1,8 @@
 //! Codex profile fixtures; no real agent configuration or keyring access.
 use seiri_core::{
     activation_apply::{
-        prepare_codex_with_vault, release_codex_mcp_with_vault, undo_codex_with_vault, SkillMode,
+        prepare_codex_with_vault, release_codex_mcp_with_vault, undo_codex_with_vault, PlanCache,
+        SkillMode,
     },
     backup_crypto::{BackupKeyError, BackupKeys},
     file_transactions::CodexProfileRoots,
@@ -62,6 +63,50 @@ impl BackupKeys for Vault {
 }
 
 #[test]
+fn codex_preview_tokens_are_single_use_and_invalidated_by_replanning() {
+    let f = Fixture::new();
+    f.profile("a", "");
+    let prepare =
+        || prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    let mut cache = PlanCache::default();
+    let first = cache.replace_codex(prepare()).unwrap().token.unwrap();
+    assert!(cache.take_codex(&first).is_ok());
+    assert!(cache.take_codex(&first).is_err());
+    let token = cache.replace_codex(prepare()).unwrap().token.unwrap();
+    assert!(cache.take_codex("wrong-token").is_err());
+    assert!(cache.take_codex(&token).is_err());
+    let old = cache.replace_codex(prepare()).unwrap().token.unwrap();
+    let new = cache.replace_codex(prepare()).unwrap().token.unwrap();
+    assert_ne!(old, new);
+    assert!(cache.take_codex(&old).is_err());
+    assert!(cache.take_codex(&new).is_err());
+    let token = cache.replace_codex(prepare()).unwrap().token.unwrap();
+    cache.invalidate();
+    assert!(cache.take_codex(&token).is_err());
+}
+
+#[test]
+fn cached_codex_plan_rejects_replaced_root_before_any_write() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", "managed");
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    let mut cache = PlanCache::default();
+    let token = cache.replace_codex(draft).unwrap().token.unwrap();
+    fs::rename(f.root.join("codex"), f.root.join("old-codex")).unwrap();
+    fs::create_dir(f.root.join("codex")).unwrap();
+    assert!(cache
+        .take_codex(&token)
+        .unwrap()
+        .apply(&f.store(), true)
+        .is_err());
+    assert!(!f.root.join("codex/AGENTS.md").exists());
+    assert!(!f.root.join("old-codex/AGENTS.md").exists());
+    assert!(cache.take_codex(&token).is_err());
+}
+
+#[test]
 fn mcp_undo_preserves_foreign_changes_and_follows_the_undo_chain() {
     let f = Fixture::new();
     f.file(
@@ -108,6 +153,7 @@ fn conflicting_or_edited_mcp_block_is_reported_and_never_changed() {
     let draft =
         prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
     assert!(draft.plan.is_none());
+    assert!(!draft.view.mcp_drift_release);
     assert!(draft
         .view
         .blockers
@@ -116,6 +162,15 @@ fn conflicting_or_edited_mcp_block_is_reported_and_never_changed() {
     f.file("codex/config.toml", "model = 'fixture'\n");
     let id = f.apply("a");
     let config = f.root.join("codex/config.toml");
+    let original = fs::read(&config).unwrap();
+    let mut unsupported = original.clone();
+    unsupported.extend_from_slice(b"\n\xff");
+    fs::write(&config, unsupported).unwrap();
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_none());
+    assert!(!draft.view.mcp_drift_release);
+    fs::write(&config, original).unwrap();
     let edited = fs::read_to_string(&config)
         .unwrap()
         .replace("command = \"one\"", "command = \"changed\"");
@@ -123,6 +178,8 @@ fn conflicting_or_edited_mcp_block_is_reported_and_never_changed() {
     let draft =
         prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
     assert!(draft.plan.is_none());
+    assert!(draft.view.mcp_drift_release);
+    assert!(!draft.view.mcp_release);
     assert!(draft
         .view
         .blockers
@@ -149,8 +206,27 @@ fn conflicting_or_edited_mcp_block_is_reported_and_never_changed() {
 }
 
 #[test]
-#[cfg(not(windows))]
-fn linked_skills_are_snapshots_and_removed_by_undo() {
+fn lost_backup_key_offers_coordinated_release_in_preview() {
+    let f = Fixture::new();
+    f.file(
+        "home/.claude.json",
+        r#"{"mcpServers":{"alpha":{"command":"one"}}}"#,
+    );
+    McpLibrary::new(f.root.join("seiri"))
+        .import_claude(&f.root.join("home"), &mut f.vault.as_ref())
+        .unwrap();
+    f.profile("a", "mcp=['alpha']");
+    f.apply("a");
+    *f.vault.key.lock().unwrap() = None;
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+    assert!(draft.plan.is_none());
+    assert!(draft.view.mcp_release);
+    assert!(!draft.view.mcp_drift_release);
+}
+
+#[test]
+fn explicit_link_mode_copies_skills_and_undo_removes_files() {
     let f = Fixture::new();
     f.profile("a", "skills=['sample']");
     f.file("seiri/library/skills/sample/SKILL.md", "one");
@@ -159,14 +235,94 @@ fn linked_skills_are_snapshots_and_removed_by_undo() {
     assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
     let id = draft.plan.unwrap().apply(&f.store(), true).unwrap().id;
     let skill = f.root.join("agents/skills/sample");
-    assert!(fs::symlink_metadata(&skill)
+    assert!(!fs::symlink_metadata(&skill)
         .unwrap()
         .file_type()
         .is_symlink());
     f.file("seiri/library/skills/sample/SKILL.md", "two");
     assert_eq!(fs::read(skill.join("SKILL.md")).unwrap(), b"one");
     undo_codex_with_vault(f.roots(), &id, true, f.vault.clone()).unwrap();
-    assert!(!skill.exists());
+    assert!(!skill.join("SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_blocks_historical_link_changes_and_allows_unchanged_link() {
+    let f = Fixture::new();
+    f.profile("a", "skills=['sample']");
+    f.profile("empty", "");
+    f.file("seiri/library/skills/sample/SKILL.md", "one");
+    let id = f.apply("a");
+    let record = f.root.join("seiri/backups").join(&id).join("activation");
+    let state_path = f.root.join("seiri/codex-activation-state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let index = state["files"][0]["current"]["index"].as_u64().unwrap() as usize;
+    state["files"][0]["target"] = serde_json::json!({"kind":"codexSkillLink", "name":"sample"});
+    let encoded = serde_json::to_vec(&state).unwrap();
+    let manifest_path = record.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let state_index = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|entry| entry["target"]["kind"] == "codexState")
+        .unwrap();
+    manifest["entries"][index]["target"] =
+        serde_json::json!({"kind":"codexSkillLink", "name":"sample"});
+    manifest["entries"][index]["after"] = serde_json::json!(id.len());
+    manifest["entries"][state_index]["after"] = serde_json::json!(encoded.len());
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::write(
+        record.join("after").join(format!("{index}.bin")),
+        id.as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        record.join("after").join(format!("{state_index}.bin")),
+        &encoded,
+    )
+    .unwrap();
+    fs::write(&state_path, encoded).unwrap();
+    let skill = f.root.join("agents/skills/sample");
+    let snapshot = f.root.join("seiri/active").join(&id).join("skills/sample");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::copy(skill.join("SKILL.md"), snapshot.join("SKILL.md")).unwrap();
+    fs::remove_dir_all(&skill).unwrap();
+    std::os::unix::fs::symlink(&snapshot, &skill).unwrap();
+    let preview = |name| {
+        prepare_codex_with_vault(
+            &f.store(),
+            f.roots(),
+            name,
+            SkillMode::Copy,
+            f.vault.clone(),
+        )
+    };
+    let unchanged = preview("a");
+    assert!(
+        unchanged.view.blockers.is_empty(),
+        "{:?}",
+        unchanged.view.blockers
+    );
+    assert!(unchanged.plan.is_some());
+    let removed = preview("empty");
+    assert!(removed.plan.is_none());
+    assert!(removed
+        .view
+        .blockers
+        .iter()
+        .any(|message| message.contains("skill links are temporarily unavailable")));
+    f.file("seiri/library/skills/sample/SKILL.md", "two");
+    let replaced = preview("a");
+    assert!(replaced.plan.is_none());
+    assert!(replaced
+        .view
+        .blockers
+        .iter()
+        .any(|message| message.contains("skill links are temporarily unavailable")));
+    assert_eq!(fs::read_link(&skill).unwrap(), snapshot);
 }
 struct Fixture {
     root: PathBuf,
@@ -227,6 +383,65 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn instruction_sections_filter_restore_and_block_invalid_or_foreign_markers() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.profile("b", "instructions='second'");
+    f.file("seiri/library/instructions/first.md", "common\r\n<!-- seiri:agent=claude -->\nClaude\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nCodex\n<!-- /seiri -->\nend");
+    f.file("seiri/library/instructions/second.md", "other");
+    f.file("codex/AGENTS.md", "foreign");
+    f.apply("a");
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"common\r\nCodex\nend"
+    );
+    f.apply("b");
+    f.apply("a");
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"common\r\nCodex\nend"
+    );
+    f.file(
+        "seiri/library/instructions/second.md",
+        "<!-- seiri :agent=claude -->\nunsafe",
+    );
+    let draft =
+        prepare_codex_with_vault(&f.store(), f.roots(), "b", SkillMode::Copy, f.vault.clone());
+    assert!(!draft.view.blockers.is_empty());
+    assert!(draft.plan.is_none());
+    assert_eq!(
+        fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+        b"common\r\nCodex\nend"
+    );
+
+    let other = Fixture::new();
+    other.profile("a", "instructions='first'");
+    other.file("seiri/library/instructions/first.md", "safe");
+    for foreign in [
+        b"<!-- seiri:agent=claude -->".as_slice(),
+        b"<!-- /seiri -->",
+        b"<!-- seiri :agent=claude -->",
+        b"prefix <!--\t/\tseiri -->",
+        b"\xff",
+    ] {
+        fs::write(other.root.join("codex/AGENTS.md"), foreign).unwrap();
+        let draft = prepare_codex_with_vault(
+            &other.store(),
+            other.roots(),
+            "a",
+            SkillMode::Copy,
+            other.vault.clone(),
+        );
+        assert!(!draft.view.blockers.is_empty());
+        assert!(draft.plan.is_none());
+        assert_eq!(
+            fs::read(other.root.join("codex/AGENTS.md")).unwrap(),
+            foreign
+        );
     }
 }
 

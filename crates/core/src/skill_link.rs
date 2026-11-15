@@ -1,9 +1,6 @@
 //! Skill links accessed relative to an already verified directory handle.
 use cap_std::fs::Dir;
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::PathBuf};
 
 pub(crate) enum LinkState {
     Missing,
@@ -24,51 +21,39 @@ pub(crate) fn inspect_at(parent: &Dir, name: &str) -> io::Result<LinkState> {
     parent.read_link_contents(name).map(LinkState::Link)
 }
 
-#[cfg(not(windows))]
-pub(crate) fn create_at(parent: &Dir, name: &str, target: &Path) -> io::Result<()> {
-    parent.symlink_contents(target, name)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn remove_at(parent: &Dir, name: &str) -> io::Result<()> {
-    parent.remove_file(name)
-}
-
-// Junction's path-only API cannot preserve the checked parent identity.
+// cap-std opens the final reparse point without following it, relative to the
+// verified parent. Unknown or non-link entries stay fail-closed.
 #[cfg(windows)]
 pub(crate) fn inspect_at(parent: &Dir, name: &str) -> io::Result<LinkState> {
     match parent.symlink_metadata(name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LinkState::Missing),
         Err(error) => Err(error),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Junction inspection is unavailable",
-        )),
+        Ok(_) => parent.read_link_contents(name).map(LinkState::Link),
     }
-}
-#[cfg(windows)]
-pub(crate) fn create_at(_: &Dir, _: &str, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Junction creation is unavailable",
-    ))
-}
-#[cfg(windows)]
-pub(crate) fn remove_at(_: &Dir, _: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Junction removal is unavailable",
-    ))
 }
 
-#[cfg(test)]
-pub(crate) fn remove(link: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        std::fs::remove_dir(link)
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::remove_file(link)
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn reads_junction_target_from_open_parent_without_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("skills");
+        let target = root.path().join("target");
+        std::fs::create_dir(&skills).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        junction::create(&target, skills.join("demo")).unwrap();
+        let parent = crate::safe_fs::open_root(&skills).unwrap();
+
+        match inspect_at(&parent, "demo").unwrap() {
+            LinkState::Link(actual) => assert_eq!(actual, target),
+            _ => panic!("expected junction"),
+        }
+        assert!(matches!(
+            inspect_at(&parent, "missing"),
+            Ok(LinkState::Missing)
+        ));
+        assert!(junction::exists(skills.join("demo")).unwrap());
     }
 }

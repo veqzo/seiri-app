@@ -251,16 +251,26 @@ fn refuses_unsupported_targets_and_instruction_projection() {
     );
     f.file(
         "seiri/library/instructions/variant.md",
+        "common\n<!-- seiri:agent=claude -->\nselected\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nother\n<!-- /seiri -->\n",
+    );
+    f.file("claude/CLAUDE.md", "common\nselected\n");
+    assert_eq!(f.plan().unwrap().rows[0].status, Status::Unchanged);
+    f.file(
+        "seiri/library/instructions/variant.md",
         "plain instructions",
     );
-    f.file(
-        "claude/CLAUDE.md",
-        "<!-- seiri:agent=codex -->\nprivate target section",
-    );
-    assert_eq!(
-        f.plan().unwrap().rows[0].reason,
-        Some(Reason::InstructionSections)
-    );
+    for foreign in [
+        "<!-- seiri:agent=codex -->",
+        "<!-- /seiri -->",
+        "<!--seiri:agent=codex -->",
+        "prefix <!--\t/\tseiri -->",
+    ] {
+        f.file("claude/CLAUDE.md", foreign);
+        assert_eq!(
+            f.plan().unwrap().rows[0].reason,
+            Some(Reason::InstructionSections)
+        );
+    }
 }
 
 #[cfg(unix)]

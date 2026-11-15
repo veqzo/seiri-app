@@ -13,11 +13,12 @@ const HEADER: usize = MAGIC.len() + NONCE;
 const OVERHEAD: usize = HEADER + TAG;
 
 /// The expected config target, selected by a trusted native caller.
-/// Tags belong to ADR 0029, not to paths or externally supplied routing data.
+/// Tags belong to ADRs 0029 and 0032, not to paths or externally supplied routing data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigBackupTarget {
     ClaudeMcp,
     CodexMcp,
+    AntigravityMcp,
 }
 
 /// The expected side of one transaction entry.
@@ -102,6 +103,7 @@ impl ConfigBackupContext<'_> {
         bytes.push(match self.target {
             ConfigBackupTarget::ClaudeMcp => 1,
             ConfigBackupTarget::CodexMcp => 2,
+            ConfigBackupTarget::AntigravityMcp => 3,
         });
         bytes.extend_from_slice(&length.to_le_bytes());
         bytes.extend_from_slice(self.transaction.as_bytes());

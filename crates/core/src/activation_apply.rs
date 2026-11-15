@@ -47,19 +47,11 @@ pub enum SkillMode {
     Copy,
     Link,
 }
-/// Use links on macOS and Linux; Windows uses copy until junction operations are handle-relative.
-pub const DEFAULT_SKILL_MODE: SkillMode = if cfg!(any(target_os = "macos", target_os = "linux")) {
-    SkillMode::Link
-} else {
-    SkillMode::Copy
-};
+/// Use copies until link changes can be recovered without racing external edits.
+pub const DEFAULT_SKILL_MODE: SkillMode = SkillMode::Copy;
 
-fn effective_skill_mode(mode: SkillMode, windows: bool) -> SkillMode {
-    if windows {
-        SkillMode::Copy
-    } else {
-        mode
-    }
+fn effective_skill_mode(_mode: SkillMode, _windows: bool) -> SkillMode {
+    SkillMode::Copy
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +62,8 @@ pub enum ActivationError {
     SettingsFile,
     Unavailable,
     Conflict,
+    SkillLinkUnavailable,
+    SkillLinkRecovery,
     Limit,
     Acknowledge,
     RecoveryRequired,
@@ -92,6 +86,8 @@ impl std::fmt::Display for ActivationError {
             Self::SettingsFile => "~/.claude/settings.json cannot be changed safely. It must be a plain file with a strict JSON object, unique top-level keys and at most 256 KiB. Fix the file, then refresh the preview.",
             Self::Unavailable => "Activation data is unavailable or unsafe. Check local files and backups, then refresh the preview.",
             Self::Conflict => "The profile, library, active state or managed files changed. Refresh the preview before trying again.",
+            Self::SkillLinkUnavailable => "Changes to existing skill links are temporarily unavailable. New skills use copies; existing links remain unchanged.",
+            Self::SkillLinkRecovery => "This pending activation contains a skill link change that cannot currently be recovered safely. Its files and backup remain in place.",
             Self::Limit => "Activation exceeds its file, snapshot or archive limit. Reduce the profile contents before retrying.",
             Self::Acknowledge => "Confirm that Claude Code sessions and external editing have stopped before changing files.",
             Self::RecoveryRequired => "A pending activation needs recovery before another change can run.",
@@ -111,6 +107,12 @@ impl std::fmt::Display for ActivationError {
 #[derive(Default)]
 pub struct PlanCache {
     cached: Option<CachedPlan>,
+    codex_cached: Option<CachedCodexPlan>,
+}
+struct CachedCodexPlan {
+    token: String,
+    created: std::time::Instant,
+    plan: CodexPlan,
 }
 struct CachedPlan {
     token: String,
@@ -147,6 +149,34 @@ impl ProjectPreview {
 impl PlanCache {
     pub fn invalidate(&mut self) {
         self.cached = None;
+        self.codex_cached = None;
+    }
+    pub fn replace_codex(&mut self, draft: CodexDraft) -> Result<PreparedView, ActivationError> {
+        self.invalidate();
+        let token = if let Some(plan) = draft.plan {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(|_| ActivationError::Unavailable)?;
+            let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.codex_cached = Some(CachedCodexPlan {
+                token: token.clone(),
+                created: std::time::Instant::now(),
+                plan,
+            });
+            Some(token)
+        } else {
+            None
+        };
+        Ok(PreparedView {
+            view: draft.view,
+            token,
+        })
+    }
+    pub fn take_codex(&mut self, token: &str) -> Result<CodexPlan, ActivationError> {
+        let cached = self.codex_cached.take().ok_or(ActivationError::Expired)?;
+        if token != cached.token || cached.created.elapsed() > std::time::Duration::from_secs(300) {
+            return Err(ActivationError::Expired);
+        }
+        Ok(cached.plan)
     }
     pub fn replace(&mut self, draft: Draft) -> Result<PreparedView, ActivationError> {
         self.invalidate();
@@ -190,6 +220,8 @@ impl From<TransactionError> for ActivationError {
     fn from(error: TransactionError) -> Self {
         match error {
             TransactionError::Conflict => Self::Conflict,
+            TransactionError::SkillLinkUnavailable => Self::SkillLinkUnavailable,
+            TransactionError::SkillLinkRecovery => Self::SkillLinkRecovery,
             TransactionError::Limit => Self::Limit,
             TransactionError::RecoveryRequired => Self::RecoveryRequired,
             TransactionError::Keyring => Self::Keyring,
@@ -206,6 +238,8 @@ pub struct ActivationView {
     pub recovery_required: bool,
     /// A lost or unusable backup key blocks the plan or the recovery (ADR 0026).
     pub mcp_release: bool,
+    /// The managed Codex MCP block has drifted and can be relinquished.
+    pub mcp_drift_release: bool,
     pub blockers: Vec<String>,
     pub changes: Vec<ChangeSummary>,
     pub settings: Vec<SettingRow>,
@@ -223,6 +257,7 @@ impl ActivationView {
             undo_transaction: None,
             recovery_required: false,
             mcp_release: false,
+            mcp_drift_release: false,
             blockers: vec![],
             changes: vec![],
             settings: vec![],
@@ -335,7 +370,16 @@ pub fn prepare_with_vault(
         view.recovery_required = transactions.has_pending()?;
         if view.recovery_required {
             view.mcp_release = transactions.pending_key_missing().unwrap_or(false);
-            return Err(ActivationError::RecoveryRequired);
+            return Err(
+                if transactions
+                    .pending_link_recovery_blocked()
+                    .unwrap_or(false)
+                {
+                    ActivationError::SkillLinkRecovery
+                } else {
+                    ActivationError::RecoveryRequired
+                },
+            );
         }
         let state_bytes = transactions.read(&TargetFile::ActivationState)?;
         let state = parse_state(state_bytes.as_deref())?;
@@ -398,6 +442,7 @@ pub fn prepare_with_vault(
                 ))
             },
         )?;
+        ensure_preview_links(&changes)?;
         let settings = plan_settings(
             &transactions,
             &document,
@@ -456,7 +501,10 @@ pub fn prepare_with_vault(
         },
         Err(error) => {
             view.mcp_release &= error == ActivationError::Keyring
-                || (error == ActivationError::RecoveryRequired && view.recovery_required);
+                || (matches!(
+                    error,
+                    ActivationError::RecoveryRequired | ActivationError::SkillLinkRecovery
+                ) && view.recovery_required);
             view.changes.clear();
             view.settings.clear();
             view.mcp.clear();
@@ -464,6 +512,10 @@ pub fn prepare_with_vault(
             Draft { view, plan: None }
         }
     }
+}
+
+fn ensure_preview_links(changes: &[FileChange]) -> Result<(), ActivationError> {
+    file_transactions::guard_link_changes(changes).map_err(Into::into)
 }
 
 impl PreparedActivation {
@@ -499,6 +551,7 @@ impl PreparedActivation {
             return Err(ActivationError::Conflict);
         }
         let transactions = FileTransactions::open_with_keys(seiri, claude, self.vault.clone())?;
+        file_transactions::guard_link_changes(&self.changes)?;
         for (name, link) in &self.links {
             if link.new {
                 transactions.write_snapshot(&self.id, name, &link.files)?;
@@ -872,9 +925,13 @@ fn desired_agent_files(
             &mut budget,
         )
         .map_err(|_| ActivationError::Unavailable)?;
-        if activation::has_sections(&files) {
-            return Err(ActivationError::Unsupported);
-        }
+        let source = files
+            .into_iter()
+            .next()
+            .and_then(|(_, bytes)| bytes)
+            .ok_or(ActivationError::Unavailable)?;
+        let rendered = crate::instruction_sections::render(&source, agent)
+            .map_err(|_| ActivationError::Unsupported)?;
         insert(
             &mut desired,
             if agent == AgentId::Codex {
@@ -882,11 +939,7 @@ fn desired_agent_files(
             } else {
                 TargetFile::Instructions
             },
-            files
-                .into_iter()
-                .next()
-                .and_then(|(_, bytes)| bytes)
-                .ok_or(ActivationError::Unavailable)?,
+            rendered,
         )?;
     }
     Ok(desired)
@@ -1057,7 +1110,7 @@ fn key(target: &TargetFile) -> Result<String, ActivationError> {
         .join("/"))
 }
 fn has_instruction_sections(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes).contains("<!-- seiri:agent=")
+    crate::instruction_sections::contains_reserved_marker(bytes)
 }
 fn charge(reads: &mut usize, bytes: usize) -> Result<(), ActivationError> {
     *reads = reads.checked_add(bytes).ok_or(ActivationError::Limit)?;
@@ -1108,12 +1161,53 @@ mod cache_tests {
     use super::*;
 
     #[test]
-    fn windows_uses_copy_even_for_explicit_link_mode() {
+    fn blocked_link_errors_explain_the_temporary_restriction() {
+        let change = ActivationError::from(TransactionError::SkillLinkUnavailable).to_string();
+        assert!(change.contains("temporarily unavailable"));
+        assert!(change.contains("copies"));
+        let recovery = ActivationError::from(TransactionError::SkillLinkRecovery).to_string();
+        assert!(recovery.contains("pending activation"));
+        assert!(recovery.contains("backup remain in place"));
+    }
+
+    #[test]
+    fn previews_allow_unchanged_managed_links_but_block_mutations_for_both_agents() {
+        for target in [
+            TargetFile::SkillLink {
+                name: "demo".into(),
+            },
+            TargetFile::CodexSkillLink {
+                name: "demo".into(),
+            },
+        ] {
+            let current = Some(b"1-2-3".to_vec());
+            let unchanged = FileChange {
+                target: target.clone(),
+                expected: current.clone(),
+                replacement: current.clone(),
+            };
+            assert!(ensure_preview_links(&[unchanged]).is_ok());
+            for replacement in [None, Some(b"4-5-6".to_vec())] {
+                let change = FileChange {
+                    target: target.clone(),
+                    expected: current.clone(),
+                    replacement,
+                };
+                assert_eq!(
+                    ensure_preview_links(&[change]).err(),
+                    Some(ActivationError::SkillLinkUnavailable)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_platforms_use_copy_even_for_explicit_link_mode() {
         assert_eq!(effective_skill_mode(SkillMode::Link, true), SkillMode::Copy);
         assert_eq!(effective_skill_mode(SkillMode::Copy, true), SkillMode::Copy);
         assert_eq!(
             effective_skill_mode(SkillMode::Link, false),
-            SkillMode::Link
+            SkillMode::Copy
         );
     }
     fn draft() -> Draft {

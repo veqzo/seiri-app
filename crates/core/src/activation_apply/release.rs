@@ -29,6 +29,7 @@ pub fn release_mcp_with_vault(
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
     let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
+    transactions.refuse_antigravity_state()?;
     // The legacy release does not know how to clear Codex ownership.
     transactions.refuse_codex_state()?;
     // Only for a key that cannot be read; a working key keeps the normal recovery.
@@ -60,6 +61,7 @@ pub fn release_mcp_coordinated_with_vault(
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
     let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
+    transactions.refuse_antigravity_state()?;
     if !transactions.backup_key_unreadable()? {
         return Err(ActivationError::Conflict);
     }

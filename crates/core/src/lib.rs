@@ -8,6 +8,7 @@ pub mod codex_toml;
 pub mod doctor;
 pub mod file_transactions;
 pub mod first_run;
+pub mod instruction_sections;
 pub mod library;
 pub mod mcp;
 mod mcp_overlay;

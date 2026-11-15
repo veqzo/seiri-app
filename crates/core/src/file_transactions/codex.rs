@@ -552,6 +552,16 @@ impl FileTransactions {
         }
     }
 
+    /// Finalized recovery may proceed only without touching a reserved entry.
+    pub(super) fn ensure_codex_temporary_absent(&self, id: &str) -> Result<(), TransactionError> {
+        let root = self.codex_root()?;
+        let temporary = temporary_name(id)?;
+        match root.symlink_metadata(&temporary) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(TransactionError::RecoveryRequired),
+        }
+    }
+
     pub(super) fn write_codex_with(
         &self,
         bytes: Option<&[u8]>,
@@ -602,6 +612,7 @@ impl FileTransactions {
             return Err(TransactionError::Invalid);
         }
         let _lock = self.lock()?;
+        self.refuse_antigravity_state()?;
         let Some(pending) = self.pending()? else {
             return Ok(());
         };
@@ -615,6 +626,18 @@ impl FileTransactions {
         let completed = marker(&archive.record, "completed")?;
         if completed && marker(&archive.record, "rolled-back")? {
             return Err(TransactionError::RecoveryRequired);
+        }
+        if archive
+            .manifest
+            .entries
+            .iter()
+            .any(|entry| is_skill_link(&entry.target))
+        {
+            let (_, changes) = self
+                .load_with(&pending.id, true)
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            self.guard_link_rollback(&changes)
+                .map_err(link_recovery_error)?;
         }
         self.clean_codex_temporary(&pending.id)?;
         if !marker(&archive.record, RELEASED)? {

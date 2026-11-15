@@ -142,16 +142,24 @@ pub async fn release_mcp_ownership(
     activation: tauri::State<'_, ActivationState>,
     acknowledged: bool,
 ) -> Result<(), String> {
-    let adapter = adapter(&app)?;
+    let home = home(&app)?;
+    let (codex, _) = crate::codex_activation::codex_home(&home, std::env::var_os("CODEX_HOME"))?;
     let cache = Arc::clone(&activation.0);
     run(&state, move |_| {
         cache
             .lock()
             .map_err(|_| CACHE_ERROR.to_string())?
             .invalidate();
-        adapter
-            .release_mcp(acknowledged)
-            .map_err(|error| error.to_string())
+        seiri_core::activation_apply::release_mcp_coordinated_with_vault(
+            &home.join(".seiri"),
+            &home.join(".claude"),
+            &codex,
+            &home.join(".agents"),
+            &home,
+            acknowledged,
+            Arc::new(seiri_core::mcp::NativeSecretStore),
+        )
+        .map_err(|error| error.to_string())
     })
     .await
 }

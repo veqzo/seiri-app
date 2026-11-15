@@ -2,6 +2,7 @@
 //!
 //! Native callers choose every root. IPC must never supply a path.
 
+pub mod antigravity;
 pub mod claude_code;
 mod claude_code_adapter;
 

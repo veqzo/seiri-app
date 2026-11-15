@@ -1,7 +1,7 @@
 //! All file I/O stays in synthetic temporary roots.
 use seiri_core::{
     profile_store::{ProfileStore, StoreError},
-    profiles::MAX_PROFILE_BYTES,
+    profiles::{AgentId, MAX_PROFILE_BYTES},
 };
 use std::{
     fs,
@@ -47,6 +47,68 @@ impl Drop for Fixture {
             .starts_with("seiri-profiles-"));
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn target_edits_are_atomic_checked_and_preserve_unrelated_content() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.create("backend").unwrap();
+    let original = "# keep\nname = 'backend'\nscope = 'global'\ntargets = ['claude'] # targets\nskills = ['old']\n[settings.claude]\nforeign = 'keep'\n";
+    fs::write(fixture.path("profiles/backend.toml"), original).unwrap();
+    let expected = store.load("backend").unwrap().summary().references();
+    let mut updated = expected.clone();
+    updated.skills.clear();
+    store
+        .save_edit(
+            "backend",
+            &expected,
+            &updated,
+            Some((&[AgentId::Claude], &[AgentId::Claude, AgentId::Codex])),
+        )
+        .unwrap();
+    let saved = store.load("backend").unwrap();
+    assert_eq!(saved.summary().targets, [AgentId::Claude, AgentId::Codex]);
+    assert!(saved.summary().skills.is_empty());
+    assert!(saved.to_toml().contains("# targets") && saved.to_toml().contains("foreign = 'keep'"));
+    let current = saved.to_toml();
+    assert!(matches!(
+        store.save_edit(
+            "backend",
+            &updated,
+            &updated,
+            Some((&[AgentId::Claude], &[AgentId::Codex]))
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert!(store
+        .save_edit(
+            "backend",
+            &updated,
+            &updated,
+            Some((&[AgentId::Claude, AgentId::Codex], &[]))
+        )
+        .is_err());
+    assert!(store
+        .save_edit(
+            "backend",
+            &updated,
+            &updated,
+            Some((
+                &[AgentId::Claude, AgentId::Codex],
+                &[AgentId::Codex, AgentId::Codex]
+            ))
+        )
+        .is_err());
+    assert_eq!(store.load("backend").unwrap().to_toml(), current);
+    let backup = fs::read_dir(fixture.path("backups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("profiles/backend.toml");
+    assert_eq!(fs::read(backup).unwrap(), original.as_bytes());
 }
 
 #[test]

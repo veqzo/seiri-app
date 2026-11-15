@@ -72,7 +72,14 @@ pub fn prepare_codex_with_vault(
         }
         view.recovery_required = initial.has_pending()?;
         if view.recovery_required {
-            return Err(ActivationError::RecoveryRequired);
+            view.mcp_release = initial.pending_key_missing().unwrap_or(false);
+            return Err(
+                if initial.pending_link_recovery_blocked().unwrap_or(false) {
+                    ActivationError::SkillLinkRecovery
+                } else {
+                    ActivationError::RecoveryRequired
+                },
+            );
         }
         let state_bytes = initial.read(&TargetFile::CodexState)?;
         let state = codex_state::parse(state_bytes.as_deref())?;
@@ -95,7 +102,16 @@ pub fn prepare_codex_with_vault(
         };
         view.recovery_required = transactions.has_pending()?;
         if view.recovery_required {
-            return Err(ActivationError::RecoveryRequired);
+            return Err(
+                if transactions
+                    .pending_link_recovery_blocked()
+                    .unwrap_or(false)
+                {
+                    ActivationError::SkillLinkRecovery
+                } else {
+                    ActivationError::RecoveryRequired
+                },
+            );
         }
         let mut reads = desired.values().map(|file| file.bytes.len()).sum::<usize>()
             + state_bytes.as_ref().map_or(0, Vec::len);
@@ -109,6 +125,7 @@ pub fn prepare_codex_with_vault(
         let mut mcp_released = false;
         if let Some(mut state) = state {
             mcp_released = state.mcp_released;
+            view.mcp_release = state.mcp.is_some();
             view.active_profile = Some(state.profile);
             view.undo_transaction = state.undo_transaction.clone().or(Some(state.transaction));
             owned_mcp = state.mcp.take();
@@ -130,6 +147,7 @@ pub fn prepare_codex_with_vault(
         )?;
         let (files, mut changes) =
             plan_files(&transactions, desired, old, &mut archives, &id, &mut view)?;
+        super::ensure_preview_links(&changes)?;
         let mcp_index =
             (!document.summary().mcp.is_empty() || owned_mcp.is_some()).then_some(changes.len());
         let mcp = codex_mcp::plan(
@@ -187,10 +205,19 @@ pub fn prepare_codex_with_vault(
     })();
     match result {
         Ok(plan) => CodexDraft {
-            view,
+            view: ActivationView {
+                mcp_release: false,
+                ..view
+            },
             plan: Some(plan),
         },
         Err(error) => {
+            view.mcp_release &= error == ActivationError::Keyring
+                || (view.recovery_required
+                    && matches!(
+                        error,
+                        ActivationError::RecoveryRequired | ActivationError::SkillLinkRecovery
+                    ));
             view.changes.clear();
             view.blockers.push(error.to_string());
             CodexDraft { view, plan: None }
@@ -255,6 +282,7 @@ impl CodexPlan {
                 }
             }
         }
+        crate::file_transactions::guard_link_changes(&self.changes)?;
         for (name, link) in &self.links {
             if link.new {
                 self.transactions

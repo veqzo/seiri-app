@@ -34,6 +34,7 @@ async function desktop(
   await page.addInitScript(
     ({ options, payload }) => {
       type References = {
+        targets: string[];
         mcp: string[];
         skills: string[];
         agents: string[];
@@ -66,6 +67,7 @@ async function desktop(
         JSON.parse(
           sessionStorage.getItem("references") ??
             JSON.stringify({
+              targets: ["claude"],
               mcp: [],
               skills: options.missing ? ["lost"] : [],
               agents: [],
@@ -78,7 +80,7 @@ async function desktop(
         return {
           name: "backend",
           scope: "global",
-          targets: ["claude"],
+          targets: references.targets,
           skills: references.skills.length,
           agents: references.agents.length,
           commands: references.commands.length,
@@ -228,6 +230,23 @@ test("import/search/filter/source preview/reimport are non-destructive and HTML 
   await expect(
     page.getByRole("status", { name: "Library status" }),
   ).toContainText("6 already present");
+});
+
+test("target edits persist and unsupported activation is explicit", async ({ page }) => {
+  await desktop(page);
+  await page.goto("/");
+  await edit(page);
+  const claude = page.getByRole("checkbox", { name: "Claude Code" });
+  await claude.click();
+  await expect(claude).toBeChecked();
+  await page.getByRole("checkbox", { name: "Codex" }).check();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Activation is unavailable for these target agents.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Preview activation" })).toBeDisabled();
+  await page.reload();
+  await edit(page);
+  await expect(page.getByRole("checkbox", { name: "Claude Code" })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "Codex" })).toBeChecked();
 });
 
 test("editor keeps filtered selections, enforces one instructions variant and persists after reload", async ({

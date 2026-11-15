@@ -44,12 +44,19 @@ impl FileTransactions {
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
-        if bytes != expected.as_deref() {
-            return Err(TransactionError::Conflict);
-        }
-        let skills = child(&self.claude, "skills", bytes.is_some())?;
+        let skills = match child(&self.claude, "skills", bytes.is_some()) {
+            Ok(skills) => skills,
+            // A missing folder holds no link; the expected state must be absent too.
+            Err(TransactionError::Unavailable) if bytes.is_none() && expected.is_none() => {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
         self.write_link_at(&skills, name, bytes, expected)
     }
+    /// Moves the link from `expected` to `bytes` (snapshot ids) inside the verified
+    /// `skills` handle. Only a Seiri link is ever removed. When the new link cannot be
+    /// created, the old one is restored; if that fails too, recovery is required.
     pub(super) fn write_link_at(
         &self,
         skills: &Dir,
@@ -57,10 +64,50 @@ impl FileTransactions {
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
-        if bytes != expected.as_deref() || self.read_link_at(skills, name)? != *expected {
+        if self.read_link_at(skills, name)? != *expected {
             return Err(TransactionError::Conflict);
         }
+        if bytes == expected.as_deref() {
+            return Ok(());
+        }
+        let wanted = bytes
+            .map(|bytes| snapshot_id(bytes).ok_or(TransactionError::Invalid))
+            .transpose()?;
+        if let Some(id) = wanted {
+            self.check_snapshot(id, name)?;
+        }
+        let old = expected
+            .as_deref()
+            .map(|bytes| snapshot_id(bytes).ok_or(TransactionError::Invalid))
+            .transpose()?;
+        if let Some(id) = old {
+            skill_link::remove_at(skills, name, &self.link_target(id, name))
+                .map_err(|_| TransactionError::Conflict)?;
+        }
+        let Some(id) = wanted else {
+            return Ok(());
+        };
+        if skill_link::create_at(skills, name, &self.link_target(id, name)).is_err() {
+            if let Some(id) = old {
+                if skill_link::create_at(skills, name, &self.link_target(id, name)).is_err() {
+                    return Err(TransactionError::RecoveryRequired);
+                }
+            }
+            return Err(TransactionError::Unavailable);
+        }
         Ok(())
+    }
+    fn link_target(&self, id: &str, name: &str) -> PathBuf {
+        self.active.join(id).join("skills").join(name)
+    }
+    /// The snapshot must exist as a real folder before a link may point at it.
+    fn check_snapshot(&self, id: &str, name: &str) -> Result<(), TransactionError> {
+        let active = child(&self.seiri, "active", false).map_err(|_| TransactionError::Conflict)?;
+        let id = child(&active, id, false).map_err(|_| TransactionError::Conflict)?;
+        let skills = child(&id, "skills", false).map_err(|_| TransactionError::Conflict)?;
+        child(&skills, name, false)
+            .map(drop)
+            .map_err(|_| TransactionError::Conflict)
     }
     /// Writes a new read-only skill snapshot below `~/.seiri/active/<id>/skills/<name>/`.
     pub(crate) fn write_snapshot(

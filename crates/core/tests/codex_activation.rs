@@ -247,7 +247,7 @@ fn explicit_link_mode_copies_skills_and_undo_removes_files() {
 
 #[cfg(unix)]
 #[test]
-fn preview_blocks_historical_link_changes_and_allows_unchanged_link() {
+fn preview_plans_changes_to_a_managed_link_without_touching_it() {
     let f = Fixture::new();
     f.profile("a", "skills=['sample']");
     f.profile("empty", "");
@@ -308,20 +308,20 @@ fn preview_blocks_historical_link_changes_and_allows_unchanged_link() {
     );
     assert!(unchanged.plan.is_some());
     let removed = preview("empty");
-    assert!(removed.plan.is_none());
-    assert!(removed
-        .view
-        .blockers
-        .iter()
-        .any(|message| message.contains("skill links are temporarily unavailable")));
+    assert!(
+        removed.view.blockers.is_empty(),
+        "{:?}",
+        removed.view.blockers
+    );
+    assert!(removed.plan.is_some());
     f.file("seiri/library/skills/sample/SKILL.md", "two");
     let replaced = preview("a");
-    assert!(replaced.plan.is_none());
     assert!(replaced
         .view
         .blockers
         .iter()
-        .any(|message| message.contains("skill links are temporarily unavailable")));
+        .all(|message| !message.contains("temporarily unavailable")));
+    // A preview never changes the link.
     assert_eq!(fs::read_link(&skill).unwrap(), snapshot);
 }
 struct Fixture {

@@ -1171,7 +1171,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn previews_allow_unchanged_managed_links_but_block_mutations_for_both_agents() {
+    fn previews_allow_unchanged_managed_links_and_gate_mutations_for_both_agents() {
         for target in [
             TargetFile::SkillLink {
                 name: "demo".into(),
@@ -1193,10 +1193,12 @@ mod cache_tests {
                     expected: current.clone(),
                     replacement,
                 };
-                assert_eq!(
-                    ensure_preview_links(&[change]).err(),
-                    Some(ActivationError::SkillLinkUnavailable)
-                );
+                let result = ensure_preview_links(&[change]);
+                if cfg!(windows) {
+                    assert_eq!(result.err(), Some(ActivationError::SkillLinkUnavailable));
+                } else {
+                    assert!(result.is_ok());
+                }
             }
         }
     }

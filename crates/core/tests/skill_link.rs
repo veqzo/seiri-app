@@ -241,7 +241,7 @@ fn default_mode_activates_a_new_skill_as_a_copy() {
 
 #[cfg(unix)]
 #[test]
-fn preview_allows_unchanged_historical_link_and_blocks_its_removal_or_replacement() {
+fn preview_plans_changes_to_a_historical_link_without_touching_it() {
     let f = Fixture::new();
     f.profile("a", "skills=['demo']");
     f.profile("empty", "");
@@ -295,22 +295,22 @@ fn preview_allows_unchanged_historical_link_and_blocks_its_removal_or_replacemen
     );
     assert!(unchanged.plan.is_some());
     let removed = f.draft("empty", SkillMode::Copy);
-    assert!(removed.plan.is_none());
-    assert!(removed
-        .view
-        .blockers
-        .iter()
-        .any(|message| message.contains("skill links are temporarily unavailable")));
+    assert!(
+        removed.view.blockers.is_empty(),
+        "{:?}",
+        removed.view.blockers
+    );
+    assert!(removed.plan.is_some());
     f.file(
         "seiri/library/skills/demo/SKILL.md",
         "---\nname: demo\ndescription: d\n---\nv2\n",
     );
     let replaced = f.draft("a", SkillMode::Copy);
-    assert!(replaced.plan.is_none());
     assert!(replaced
         .view
         .blockers
         .iter()
-        .any(|message| message.contains("skill links are temporarily unavailable")));
+        .all(|message| !message.contains("temporarily unavailable")));
+    // A preview never changes the link.
     assert_eq!(f.linked_id().as_deref(), Some(id.as_str()));
 }

@@ -664,123 +664,164 @@ fn linked(store: &FileTransactions) -> Option<String> {
         .map(|bytes| String::from_utf8(bytes).unwrap())
 }
 
+fn link_path(f: &Fixture) -> PathBuf {
+    f.0.join("claude/skills/demo")
+}
+
 #[cfg(unix)]
 #[test]
-fn link_changes_are_blocked_before_any_mutation() {
+fn links_are_created_replaced_removed_and_undone() {
     let f = Fixture::new();
     let store = f.store();
     let (a, b) = (snapshot(&store), snapshot(&store));
-    assert_eq!(
-        store.apply(vec![link("demo", None, Some(&a))]).err(),
-        Some(TransactionError::SkillLinkUnavailable)
-    );
-    assert!(!f.0.join("seiri/backups").exists());
-    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
-    std::os::unix::fs::symlink(
-        f.0.join("seiri/active").join(&a).join("skills/demo"),
-        f.0.join("claude/skills/demo"),
-    )
-    .unwrap();
+    let first = store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    let second = store
+        .apply(vec![
+            f.change("other", None, Some(b"new")),
+            link("demo", Some(&a), Some(&b)),
+        ])
+        .unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(b.as_str()));
+    let third = store.apply(vec![link("demo", Some(&b), None)]).unwrap();
+    assert_eq!(linked(&store), None);
+    // The snapshots stay; only the link entry was removed.
+    assert!(f
+        .0
+        .join("seiri/active")
+        .join(&a)
+        .join("skills/demo/SKILL.md")
+        .exists());
+    assert!(f
+        .0
+        .join("seiri/active")
+        .join(&b)
+        .join("skills/demo/SKILL.md")
+        .exists());
+    store.undo(&third.id).unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(b.as_str()));
+    store.undo(&second.id).unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    assert!(!f.0.join("claude/commands/other.md").exists());
+    store.undo(&first.id).unwrap();
+    assert_eq!(linked(&store), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_missing_snapshot_is_refused_before_any_change() {
+    let f = Fixture::new();
+    let store = f.store();
+    let missing = unique_id();
     let result = store.apply(vec![
         f.change("other", None, Some(b"new")),
-        link("demo", Some(&a), Some(&b)),
+        link("demo", None, Some(&missing)),
     ]);
-    assert_eq!(result.err(), Some(TransactionError::SkillLinkUnavailable));
+    assert!(result.is_err());
     assert!(!f.0.join("claude/commands/other.md").exists());
+    assert!(fs::symlink_metadata(link_path(&f)).is_err());
+    assert!(store.pending().unwrap().is_none() || store.recover().is_ok());
+    assert!(fs::symlink_metadata(link_path(&f)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_foreign_link_or_folder_is_never_removed() {
+    let f = Fixture::new();
+    let store = f.store();
+    let a = snapshot(&store);
+    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
+    fs::create_dir_all(f.0.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(f.0.join("elsewhere"), link_path(&f)).unwrap();
+    assert!(store.apply(vec![link("demo", Some(&a), None)]).is_err());
+    assert!(fs::symlink_metadata(link_path(&f))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(f.0.join("elsewhere").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_rolls_back_an_interrupted_link_change() {
+    let f = Fixture::new();
+    let store = f.store();
+    let (a, b) = (snapshot(&store), snapshot(&store));
+    store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| store.apply_with(
+        vec![
+            link("demo", Some(&a), Some(&b)),
+            f.change("last", None, Some(b"last")),
+        ],
+        |index| {
+            if index == 1 {
+                panic!("interrupt after the link write");
+            }
+            Ok(())
+        }
+    )))
+    .is_err());
+    assert_eq!(linked(&store).as_deref(), Some(b.as_str()));
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
     assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    assert!(!f.0.join("claude/commands/last.md").exists());
     assert!(store.pending().unwrap().is_none());
 }
 
 #[cfg(unix)]
 #[test]
-fn old_link_archive_blocks_undo_and_recovery_without_partial_restoration() {
+fn recovery_finishes_a_link_removed_before_the_new_link_was_created() {
     let f = Fixture::new();
     let store = f.store();
-    let id = snapshot(&store);
-    let record = store
-        .apply(vec![
-            f.change("demo", None, Some(id.as_bytes())),
-            f.change("other", None, Some(b"new")),
-        ])
-        .unwrap();
-    let record_path = f.record_path(&record.id);
-    let manifest_path = record_path.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    manifest["entries"][0]["target"] = serde_json::json!({"kind":"skillLink", "name":"demo"});
-    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
-    std::os::unix::fs::symlink(
-        f.0.join("seiri/active").join(&id).join("skills/demo"),
-        f.0.join("claude/skills/demo"),
-    )
-    .unwrap();
-    assert_eq!(
-        store.undo(&record.id).err(),
-        Some(TransactionError::SkillLinkUnavailable)
-    );
-    assert_eq!(f.bytes("claude/commands/other.md"), b"new");
-    assert!(store.pending().unwrap().is_none());
-    // A completed transaction needs no link access, even if another process
-    // has replaced the old entry with an unrelated file.
-    fs::remove_file(f.0.join("claude/skills/demo")).unwrap();
-    f.file("claude/skills/demo", b"foreign");
-    f.pending(&record.id);
-    assert!(matches!(store.recover().unwrap(), Recovery::Completed(_)));
-    assert_eq!(f.bytes("claude/skills/demo"), b"foreign");
-    assert!(matches!(store.recover().unwrap(), Recovery::NothingPending));
-    fs::remove_file(record_path.join("completed")).unwrap();
-    fs::write(record_path.join("rolled-back"), b"1").unwrap();
-    f.pending(&record.id);
+    let (a, b) = (snapshot(&store), snapshot(&store));
+    store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| store.apply_with(
+        vec![
+            link("demo", Some(&a), Some(&b)),
+            f.change("last", None, Some(b"last")),
+        ],
+        |index| {
+            if index == 1 {
+                panic!("interrupt after the link write");
+            }
+            Ok(())
+        }
+    )))
+    .is_err());
+    // Simulate a crash between the removal and the creation of the new link.
+    fs::remove_file(link_path(&f)).unwrap();
     assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
-    assert_eq!(f.bytes("claude/skills/demo"), b"foreign");
-    assert!(matches!(store.recover().unwrap(), Recovery::NothingPending));
-    fs::write(record_path.join("completed"), b"1").unwrap();
-    f.pending(&record.id);
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_does_not_recreate_an_unchanged_link_the_user_deleted() {
+    let f = Fixture::new();
+    let store = f.store();
+    let a = snapshot(&store);
+    store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| store.apply_with(
+        vec![
+            link("demo", Some(&a), Some(&a)),
+            f.change("one", None, Some(b"one")),
+            f.change("two", None, Some(b"two")),
+        ],
+        |index| {
+            if index == 2 {
+                panic!("interrupt");
+            }
+            Ok(())
+        }
+    )))
+    .is_err());
+    fs::remove_file(link_path(&f)).unwrap();
     assert_eq!(
         store.recover().err(),
         Some(TransactionError::RecoveryRequired)
     );
+    assert_eq!(linked(&store), None);
     assert!(store.pending().unwrap().is_some());
-    fs::remove_file(record_path.join("completed")).unwrap();
-    fs::remove_file(record_path.join("rolled-back")).unwrap();
-    fs::remove_file(f.0.join("claude/skills/demo")).unwrap();
-    std::os::unix::fs::symlink(
-        f.0.join("seiri/active").join(&id).join("skills/demo"),
-        f.0.join("claude/skills/demo"),
-    )
-    .unwrap();
-    fs::write(record_path.join(RELEASED), b"1").unwrap();
-    f.pending(&record.id);
-    let pending = f.bytes("seiri/activation-pending.json");
-    assert!(store.pending_link_recovery_blocked().unwrap());
-    let preview = crate::activation_apply::prepare_with(
-        &crate::profile_store::ProfileStore::new(f.0.join("seiri")),
-        &f.0.join("seiri"),
-        &f.0.join("claude"),
-        "unused",
-        crate::activation_apply::SkillMode::Copy,
-    );
-    assert!(preview.view.recovery_required);
-    assert!(preview.plan.is_none());
-    assert!(preview
-        .view
-        .blockers
-        .iter()
-        .any(|message| message.contains("skill link change")));
-    assert_eq!(
-        store.recover().err(),
-        Some(TransactionError::SkillLinkRecovery)
-    );
-    assert_eq!(f.bytes("claude/commands/other.md"), b"new");
-    assert_eq!(f.bytes("seiri/activation-pending.json"), pending);
-    assert_eq!(linked(&store).as_deref(), Some(id.as_str()));
-    fs::remove_file(record_path.join(RELEASED)).unwrap();
-    assert_eq!(
-        store.recover().err(),
-        Some(TransactionError::SkillLinkRecovery)
-    );
-    assert_eq!(f.bytes("seiri/activation-pending.json"), pending);
 }
 
 #[test]
@@ -834,11 +875,19 @@ fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
         store.apply(vec![link("demo", None, Some("../x"))]).err(),
         Some(TransactionError::Invalid)
     );
-    assert_eq!(
-        store.apply(vec![link("demo", None, Some(&a))]).err(),
-        Some(TransactionError::SkillLinkUnavailable)
-    );
-    assert_eq!(linked(&store), None);
+    #[cfg(unix)]
+    {
+        store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+        assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            store.apply(vec![link("demo", None, Some(&a))]).err(),
+            Some(TransactionError::SkillLinkUnavailable)
+        );
+        assert_eq!(linked(&store), None);
+    }
 }
 
 #[test]
@@ -993,12 +1042,17 @@ fn skill_link_operations_keep_the_open_parent_after_path_swap() {
     let parent = child(&store.claude, "skills", false).unwrap();
     fs::rename(f.0.join("claude/skills"), f.0.join("claude/old-skills")).unwrap();
     std::os::unix::fs::symlink(f.0.join("outside"), f.0.join("claude/skills")).unwrap();
-    assert_eq!(
-        store
-            .write_link_at(&parent, "demo", Some(id.as_bytes()), &None)
-            .err(),
-        Some(TransactionError::Conflict)
-    );
+    store
+        .write_link_at(&parent, "demo", Some(id.as_bytes()), &None)
+        .unwrap();
+    // The link lands in the folder the handle was opened on, never in the swapped path.
     assert!(!f.0.join("outside/demo").exists());
-    assert_eq!(store.read_link_at(&parent, "demo").unwrap(), None);
+    assert!(fs::symlink_metadata(f.0.join("claude/old-skills/demo"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        store.read_link_at(&parent, "demo").unwrap(),
+        Some(id.into_bytes())
+    );
 }

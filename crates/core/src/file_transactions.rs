@@ -616,6 +616,10 @@ impl FileTransactions {
 
     /// Classify a pending link rollback without reading encrypted configuration sides.
     pub(crate) fn pending_link_recovery_blocked(&self) -> Result<bool, TransactionError> {
+        // Only Windows still blocks link changes (see `guard_link_changes`).
+        if !cfg!(windows) {
+            return Ok(false);
+        }
         let Some(pending) = self.pending()? else {
             return Ok(false);
         };
@@ -789,18 +793,8 @@ impl FileTransactions {
         Ok(())
     }
     fn guard_link_rollback(&self, changes: &[FileChange]) -> Result<(), TransactionError> {
-        // Conservatively block every journal that could need a link change.
-        // Checking the live entry here would race a later replacement.
-        guard_link_changes(changes)?;
-        for change in changes
-            .iter()
-            .filter(|change| is_skill_link(&change.target))
-        {
-            if self.read(&change.target)? != change.expected {
-                return Err(TransactionError::Conflict);
-            }
-        }
-        Ok(())
+        // `rollback` checks every live link against the journal before it restores one.
+        guard_link_changes(changes)
     }
     fn load(&self, id: &str) -> Result<(Dir, Vec<FileChange>), TransactionError> {
         self.load_with(id, false)
@@ -927,11 +921,12 @@ impl FileTransactions {
 fn known(change: &FileChange, current: &Option<Vec<u8>>) -> bool {
     *current == change.expected
         || *current == change.replacement
+        // A crash between the removal of the old link and the creation of the new one.
         || (current.is_none()
-            && matches!(
-                change.target,
-                TargetFile::SkillLink { .. } | TargetFile::CodexSkillLink { .. }
-            ))
+            && is_skill_link(&change.target)
+            && change.expected.is_some()
+            && change.replacement.is_some()
+            && change.expected != change.replacement)
 }
 fn snapshot_id(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok().filter(|id| valid_id(id))
@@ -973,6 +968,9 @@ fn is_skill_link(target: &TargetFile) -> bool {
     )
 }
 
+/// Link creation on Windows needs the junction API with an absolute path, which is
+/// not verified natively yet. Every link change stays blocked there.
+#[cfg(windows)]
 pub(crate) fn guard_link_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
     if changes
         .iter()
@@ -980,6 +978,11 @@ pub(crate) fn guard_link_changes(changes: &[FileChange]) -> Result<(), Transacti
     {
         return Err(TransactionError::SkillLinkUnavailable);
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn guard_link_changes(_changes: &[FileChange]) -> Result<(), TransactionError> {
     Ok(())
 }
 

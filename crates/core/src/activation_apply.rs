@@ -804,6 +804,7 @@ fn parse_state(bytes: Option<&[u8]>) -> Result<Option<ManagedState>, ActivationE
                         | TargetFile::Settings
                         | TargetFile::McpConfig
                         | TargetFile::CodexMcpConfig
+                        | TargetFile::AntigravityMcpConfig
                 ) || (state.version == 1 && matches!(file.target, TargetFile::SkillLink { .. }))
                     || file.index >= 4096
                     || file.baseline.index >= 4096

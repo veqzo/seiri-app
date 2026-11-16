@@ -1,0 +1,324 @@
+//! Recovery and lost-key release of Antigravity records. Synthetic roots only.
+use super::antigravity::{crash, fixture, roots, store, LIVE, POINTER};
+use super::*;
+
+const MARKER: &str = "seiri/backup-key-in-use";
+const TARGET: TargetFile = TargetFile::AntigravityMcpConfig;
+
+type Pending4 = (Fixture, Arc<KeyVault>, FileTransactions, Pending);
+
+/// A transaction interrupted before its first write; `before` is the live config.
+fn pending_with(before: Option<&[u8]>, after: Option<&[u8]>) -> Pending4 {
+    let f = fixture();
+    let vault = Arc::new(KeyVault::default());
+    let store = store(&f, &vault);
+    if let Some(before) = before {
+        f.file(LIVE, before);
+    }
+    let pending = crash(&store, before, after);
+    (f, vault, store, pending)
+}
+
+/// Continues the interrupted transaction up to and including the rename.
+fn publish_after(store: &FileTransactions, before: Option<&[u8]>, after: &[u8]) {
+    store
+        .write(&TARGET, Some(after), &before.map(<[u8]>::to_vec))
+        .unwrap();
+}
+
+fn temporary(id: &str) -> String {
+    format!("antigravity/.seiri-antigravity-{id}.tmp")
+}
+
+fn release_all(
+    f: &Fixture,
+    vault: &Arc<KeyVault>,
+) -> Result<(), crate::activation_apply::ActivationError> {
+    crate::activation_apply::release_mcp_coordinated_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        &f.0.join("codex"),
+        &f.0.join("agents"),
+        &f.0.join("antigravity"),
+        &f.0.join("home"),
+        true,
+        vault.clone(),
+    )
+}
+
+#[test]
+fn recovery_rolls_back_to_the_recorded_before_bytes() {
+    let (f, _, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
+    assert_eq!(f.bytes(LIVE), b"before");
+    assert!(!f.0.join(POINTER).exists());
+    assert!(f.record_path(&pending.id).join("rolled-back").exists());
+    let pending = crash(&store, Some(b"before"), Some(b"after"));
+    publish_after(&store, Some(b"before"), b"after");
+    assert_eq!(f.bytes(LIVE), b"after");
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
+    assert_eq!(f.bytes(LIVE), b"before");
+    assert!(!f.0.join(temporary(&pending.id)).exists());
+    assert!(matches!(store.recover().unwrap(), Recovery::NothingPending));
+}
+
+#[test]
+fn recovery_of_a_committed_record_only_clears_the_pointer() {
+    let (f, _, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    publish_after(&store, Some(b"before"), b"after");
+    fs::write(f.record_path(&pending.id).join("completed"), b"1").unwrap();
+    assert!(matches!(store.recover().unwrap(), Recovery::Completed(_)));
+    assert_eq!(f.bytes(LIVE), b"after");
+    assert!(!f.0.join(POINTER).exists());
+}
+
+#[test]
+fn recovery_removes_only_the_exact_reserved_temporary() {
+    let (f, _, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    f.file(&temporary(&pending.id), b"leftover");
+    f.file("antigravity/.seiri-antigravity-1-2-3.tmp", b"foreign");
+    f.file("antigravity/notes.tmp", b"foreign");
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
+    assert!(!f.0.join(temporary(&pending.id)).exists());
+    assert!(f
+        .0
+        .join("antigravity/.seiri-antigravity-1-2-3.tmp")
+        .exists());
+    assert!(f.0.join("antigravity/notes.tmp").exists());
+    assert_eq!(f.bytes(LIVE), b"before");
+}
+
+#[test]
+fn recovery_keeps_the_pointer_when_the_temporary_is_not_a_plain_file() {
+    let (f, _, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    let temp = f.0.join(temporary(&pending.id));
+    fs::create_dir(&temp).unwrap();
+    assert!(store.recover().is_err());
+    assert!(temp.is_dir() && f.0.join(POINTER).exists());
+    fs::remove_dir(&temp).unwrap();
+    f.file("outside", b"synthetic");
+    fs::hard_link(f.0.join("outside"), &temp).unwrap();
+    assert!(store.recover().is_err());
+    assert!(temp.exists() && f.0.join(POINTER).exists());
+    assert_eq!(f.bytes("outside"), b"synthetic");
+    #[cfg(unix)]
+    {
+        fs::remove_file(&temp).unwrap();
+        std::os::unix::fs::symlink(f.0.join("outside"), &temp).unwrap();
+        assert!(store.recover().is_err());
+        assert!(temp.symlink_metadata().is_ok() && f.0.join(POINTER).exists());
+        assert_eq!(f.bytes("outside"), b"synthetic");
+    }
+    assert_eq!(f.bytes(LIVE), b"before");
+}
+
+#[test]
+fn recovery_refuses_unknown_drift_and_never_overwrites_it() {
+    let (f, _, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    f.file(LIVE, b"external edit");
+    assert_eq!(
+        store.recover().err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    assert_eq!(f.bytes(LIVE), b"external edit");
+    assert!(f.0.join(POINTER).exists());
+    assert!(!f.record_path(&pending.id).join("rolled-back").exists());
+}
+
+#[test]
+fn recovery_refuses_a_replaced_root_and_opens_no_unrelated_path() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    f.file(&temporary(&pending.id), b"leftover");
+    // An open directory handle blocks a rename on Windows.
+    drop(store);
+    fs::rename(f.0.join("antigravity"), f.0.join("old")).unwrap();
+    fs::create_dir(f.0.join("antigravity")).unwrap();
+    f.file(LIVE, b"replacement root");
+    let store = FileTransactions::open_antigravity_with_keys(roots(&f), vault).unwrap();
+    assert!(store.recover().is_err());
+    assert!(f.0.join(POINTER).exists());
+    assert_eq!(f.bytes(LIVE), b"replacement root");
+    assert_eq!(f.bytes("old/mcp_config.json"), b"before");
+    assert!(f
+        .0
+        .join("old")
+        .join(format!(".seiri-antigravity-{}.tmp", pending.id))
+        .exists());
+}
+
+#[test]
+fn recovery_with_an_absent_before_side_fails_closed_without_unlinking() {
+    let (f, _, store, _) = pending_with(None, Some(b"after"));
+    // Interrupted before the rename: nothing was published, so nothing needs removal.
+    assert!(matches!(store.recover().unwrap(), Recovery::RolledBack(_)));
+    assert!(!f.0.join(LIVE).exists());
+    let pending = crash(&store, None, Some(b"after"));
+    publish_after(&store, None, b"after");
+    for _ in 0..2 {
+        assert_eq!(
+            store.recover().err(),
+            Some(TransactionError::RecoveryRequired)
+        );
+        assert_eq!(f.bytes(LIVE), b"after");
+        assert!(f.0.join(POINTER).exists());
+        assert!(!f.record_path(&pending.id).join("rolled-back").exists());
+    }
+}
+
+#[test]
+fn release_needs_an_acknowledgement_an_unreadable_key_and_its_own_scope() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    assert_eq!(
+        store.release_antigravity_pending(false).err(),
+        Some(TransactionError::Invalid)
+    );
+    assert_eq!(
+        store.release_antigravity_pending(true).err(),
+        Some(TransactionError::Conflict),
+        "a readable key is never released"
+    );
+    let claude =
+        FileTransactions::open_with_keys(&f.0.join("seiri"), &f.0.join("claude"), vault.clone())
+            .unwrap();
+    assert_eq!(
+        claude.release_antigravity_pending(true).err(),
+        Some(TransactionError::Invalid)
+    );
+    assert!(f.0.join(POINTER).exists());
+    assert!(!f.record_path(&pending.id).join(RELEASED).exists());
+}
+
+#[test]
+fn release_never_opens_the_live_config_and_clears_the_pointer_last() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    publish_after(&store, Some(b"before"), b"after");
+    f.file(&temporary(&pending.id), b"leftover");
+    // A hard-linked live config cannot be read; a release that opened it would fail.
+    f.file("outside", b"synthetic");
+    fs::remove_file(f.0.join(LIVE)).unwrap();
+    fs::hard_link(f.0.join("outside"), f.0.join(LIVE)).unwrap();
+    *vault.0.lock().unwrap() = None;
+    assert!(store.pending_key_missing().unwrap());
+    store.release_antigravity_pending(true).unwrap();
+    assert_eq!(f.bytes(LIVE), b"synthetic");
+    assert_eq!(f.bytes("outside"), b"synthetic");
+    assert!(!f.0.join(temporary(&pending.id)).exists());
+    assert!(f.record_path(&pending.id).join(RELEASED).exists());
+    assert!(!f.0.join(POINTER).exists());
+    assert!(
+        f.0.join(MARKER).exists(),
+        "the key marker is released later"
+    );
+    assert!(
+        store.undo(&pending.id).is_err(),
+        "a released record is never undone"
+    );
+    assert_eq!(f.bytes(LIVE), b"synthetic");
+    store.release_antigravity_pending(true).unwrap();
+}
+
+#[test]
+fn release_finishes_after_an_interruption_between_marker_and_pointer() {
+    let (f, vault, store, pending) = pending_with(None, Some(b"after"));
+    publish_after(&store, None, b"after");
+    *vault.0.lock().unwrap() = None;
+    fs::write(f.record_path(&pending.id).join(RELEASED), b"1").unwrap();
+    assert!(f.0.join(POINTER).exists());
+    store.release_antigravity_pending(true).unwrap();
+    assert!(!f.0.join(POINTER).exists());
+    assert_eq!(
+        f.bytes(LIVE),
+        b"after",
+        "an absent before side is never unlinked"
+    );
+}
+
+#[test]
+fn release_keeps_pointer_and_marker_when_cleanup_or_scope_is_unsafe() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    *vault.0.lock().unwrap() = None;
+    let temp = f.0.join(temporary(&pending.id));
+    f.file("outside", b"synthetic");
+    fs::hard_link(f.0.join("outside"), &temp).unwrap();
+    assert!(store.release_antigravity_pending(true).is_err());
+    assert!(release_all(&f, &vault).is_err());
+    for _ in 0..2 {
+        assert!(f.0.join(POINTER).exists() && f.0.join(MARKER).exists());
+        assert!(!f.record_path(&pending.id).join(RELEASED).exists());
+    }
+    assert!(temp.exists());
+    fs::remove_file(&temp).unwrap();
+    f.file("seiri/antigravity-activation-state.json", b"reserved");
+    assert!(store.release_antigravity_pending(true).is_err());
+    assert!(release_all(&f, &vault).is_err());
+    assert!(f.0.join(POINTER).exists() && f.0.join(MARKER).exists());
+    fs::remove_file(f.0.join("seiri/antigravity-activation-state.json")).unwrap();
+    // An open directory handle blocks a rename on Windows.
+    drop(store);
+    fs::rename(f.0.join("antigravity"), f.0.join("old")).unwrap();
+    assert!(release_all(&f, &vault).is_err());
+    fs::create_dir(f.0.join("antigravity")).unwrap();
+    f.file(LIVE, b"unrelated");
+    assert!(release_all(&f, &vault).is_err());
+    assert!(
+        FileTransactions::open_antigravity_with_keys(roots(&f), vault.clone())
+            .unwrap()
+            .release_antigravity_pending(true)
+            .is_err()
+    );
+    assert!(f.0.join(POINTER).exists() && f.0.join(MARKER).exists());
+    assert_eq!(f.bytes(LIVE), b"unrelated");
+    assert_eq!(f.bytes("old/mcp_config.json"), b"before");
+}
+
+#[test]
+fn coordinated_release_handles_antigravity_before_the_marker_and_is_repeatable() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    publish_after(&store, Some(b"before"), b"after");
+    f.file(&temporary(&pending.id), b"leftover");
+    *vault.0.lock().unwrap() = None;
+    release_all(&f, &vault).unwrap();
+    assert!(!f.0.join(POINTER).exists());
+    assert!(!f.0.join(MARKER).exists());
+    assert!(f.record_path(&pending.id).join(RELEASED).exists());
+    assert_eq!(f.bytes(LIVE), b"after");
+    assert!(!f.0.join(temporary(&pending.id)).exists());
+    release_all(&f, &vault).unwrap();
+    assert!(!f.0.join(MARKER).exists());
+}
+
+#[test]
+fn legacy_release_entry_points_fail_closed_for_an_antigravity_record() {
+    let (f, vault, store, pending) = pending_with(Some(b"before"), Some(b"after"));
+    publish_after(&store, Some(b"before"), b"after");
+    *vault.0.lock().unwrap() = None;
+    let claude =
+        FileTransactions::open_with_keys(&f.0.join("seiri"), &f.0.join("claude"), vault.clone())
+            .unwrap();
+    assert_eq!(
+        store.recover_without_mcp().err(),
+        Some(TransactionError::Invalid)
+    );
+    assert_eq!(
+        claude.recover_without_mcp().err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    assert_eq!(
+        claude.release_mcp_marker().err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    assert!(crate::activation_apply::release_mcp_with_vault(
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        true,
+        vault.clone()
+    )
+    .is_err());
+    assert!(f.0.join(POINTER).exists() && f.0.join(MARKER).exists());
+    assert_eq!(f.bytes(LIVE), b"after");
+    assert!(!f.record_path(&pending.id).join(RELEASED).exists());
+    f.file("seiri/antigravity-activation-state.json", b"reserved");
+    f.file("seiri/backup-key-in-use", b"1");
+    assert!(claude.release_mcp_marker().is_err());
+    assert!(f.0.join(MARKER).exists());
+}

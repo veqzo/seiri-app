@@ -62,6 +62,8 @@ pub enum TargetFile {
     CodexSkillLink {
         name: String,
     },
+    /// Fixed Antigravity `mcp_config.json`; encrypted BK2 sides (ADR 0034).
+    AntigravityMcpConfig,
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -71,6 +73,7 @@ impl TargetFile {
         };
         let path = match self {
             Self::CodexMcpConfig => return Ok(PathBuf::from("config.toml")),
+            Self::AntigravityMcpConfig => return Ok(PathBuf::from("mcp_config.json")),
             Self::CodexState => return Ok(PathBuf::from("codex-activation-state.json")),
             Self::CodexInstructions => return Ok(PathBuf::from("AGENTS.md")),
             Self::McpConfig => return Ok(PathBuf::from(".claude.json")),
@@ -107,13 +110,16 @@ impl TargetFile {
         Ok(path)
     }
     fn encrypted(&self) -> bool {
-        matches!(self, Self::McpConfig | Self::CodexMcpConfig)
+        matches!(
+            self,
+            Self::McpConfig | Self::CodexMcpConfig | Self::AntigravityMcpConfig
+        )
     }
     fn limit(&self) -> usize {
         match self {
             Self::ActivationState | Self::CodexState => MAX_MANIFEST,
             Self::SkillLink { .. } | Self::CodexSkillLink { .. } => 80,
-            Self::McpConfig | Self::CodexMcpConfig => 1024 * 1024,
+            Self::McpConfig | Self::CodexMcpConfig | Self::AntigravityMcpConfig => 1024 * 1024,
             Self::Skill { components, .. } | Self::CodexSkill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
@@ -206,6 +212,7 @@ struct Entry {
 #[serde(rename_all = "lowercase")]
 enum TransactionAgent {
     Codex,
+    Antigravity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,6 +261,7 @@ pub struct FileTransactions {
     /// Set for a project transaction; targets then resolve below the project folder.
     project: Option<ProjectScope>,
     codex: Option<codex::CodexScope>,
+    antigravity: Option<antigravity::AntigravityScope>,
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
@@ -271,6 +279,7 @@ impl FileTransactions {
             keys: None,
             project: None,
             codex: None,
+            antigravity: None,
         })
     }
 
@@ -320,6 +329,7 @@ impl FileTransactions {
         {
             return Err(TransactionError::NoChanges);
         }
+        self.check_antigravity_changes(&changes)?;
         for change in &changes {
             self.check(change, &change.expected)?;
         }
@@ -343,9 +353,15 @@ impl FileTransactions {
         let manifest = Manifest {
             skill_root: self.skill_root_binding(),
             agent: self.agent(),
-            identity: self.codex.as_ref().map(|scope| scope.identity),
+            identity: self
+                .codex
+                .as_ref()
+                .map(|scope| scope.identity)
+                .or_else(|| self.antigravity.as_ref().map(|scope| scope.identity)),
             version: if self.codex.is_some() {
                 8
+            } else if self.antigravity.is_some() {
+                9
             } else {
                 match (&project, key.is_some()) {
                     (None, _) => 5,
@@ -473,8 +489,8 @@ impl FileTransactions {
     }
 
     fn recover_with(&self, skip_mcp: bool) -> Result<Recovery, TransactionError> {
-        // Legacy lost-key routing has no authority to release a Codex record.
-        if skip_mcp && self.codex.is_some() {
+        // Legacy lost-key routing has no authority to release a Codex or Antigravity record.
+        if skip_mcp && (self.codex.is_some() || self.antigravity.is_some()) {
             return Err(TransactionError::Invalid);
         }
         let _lock = self.lock()?;
@@ -520,6 +536,7 @@ impl FileTransactions {
             return Ok(Recovery::Completed(result));
         }
         let finalized_global = self.codex.is_none()
+            && self.antigravity.is_none()
             && self.project.is_none()
             && (already_completed || already_rolled_back);
         if !finalized_global
@@ -555,6 +572,17 @@ impl FileTransactions {
             // A crash can leave the exclusive temporary name occupied.
             if !self.detached_codex() {
                 self.clean_codex_temporary(&pending.id)?;
+            }
+        }
+        if self.antigravity.is_some() {
+            // The exact reserved temporary is the only entry recovery may remove.
+            self.clean_antigravity_temporary(&pending.id)?;
+            if marker(&pending_archive.record, RELEASED)? {
+                self.clear_pending()?;
+                return Ok(Recovery::Completed(TransactionRecord {
+                    id: pending.id,
+                    files: 1,
+                }));
             }
         }
         let (record, changes) = self
@@ -606,6 +634,11 @@ impl FileTransactions {
                         None => pointer.project.is_some() != pointer.identity.is_some(),
                         Some(TransactionAgent::Codex) => {
                             pointer.project.is_some() || pointer.identity.is_none()
+                        }
+                        Some(TransactionAgent::Antigravity) => {
+                            pointer.project.is_some()
+                                || pointer.skill_root.is_some()
+                                || pointer.identity.is_none()
                         }
                     }
                 {
@@ -685,6 +718,9 @@ impl FileTransactions {
     }
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
         self.admit_target(target)?;
+        if *target == TargetFile::AntigravityMcpConfig {
+            return self.read_antigravity();
+        }
         if *target == TargetFile::CodexMcpConfig {
             return self.read_codex();
         }
@@ -718,6 +754,9 @@ impl FileTransactions {
         expected: &Option<Vec<u8>>,
     ) -> Result<(), TransactionError> {
         self.admit_target(target)?;
+        if *target == TargetFile::AntigravityMcpConfig {
+            return self.write_antigravity_with(bytes, expected, || {});
+        }
         if let TargetFile::CodexSkillLink { name } = target {
             return self.write_codex_link(name, bytes, expected);
         }

@@ -74,6 +74,13 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/file_transactions/antigravity.rs",
+    {
+      reason: "Self::open opens the guarded Seiri roots; root.open_with creates the exclusive no-follow owner-only reserved temporary (write only); content reads use safe_fs",
+      allow: [String.raw`::open\s*\(`, String.raw`\.open(_with)?\s*\(`],
+    },
+  ],
+  [
     "crates/core/src/file_transactions/mcp_config.rs",
     {
       reason: "backup_crypto::open decrypts bytes in memory; ~/.claude.json reads use safe_fs",

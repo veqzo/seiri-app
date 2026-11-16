@@ -5,7 +5,8 @@ use super::{acknowledge, parse_state, ActivationError};
 use crate::{
     backup_crypto::Vault,
     file_transactions::{
-        self, CodexProfileRoots, FileChange, FileTransactions, TargetFile, TransactionError,
+        self, AntigravityRoots, CodexProfileRoots, FileChange, FileTransactions, TargetFile,
+        TransactionError,
     },
     mcp::NativeSecretStore,
     profile_store::unique_id,
@@ -50,11 +51,14 @@ pub fn release_mcp_with_vault(
 }
 
 /// Release all managed scopes after a lost key. Agent roots are trusted native inputs.
+/// An Antigravity pending record is released first and never opens its live config.
+#[allow(clippy::too_many_arguments)]
 pub fn release_mcp_coordinated_with_vault(
     seiri: &Path,
     claude: &Path,
     codex: &Path,
     agents: &Path,
+    antigravity: &Path,
     home: &Path,
     acknowledged: bool,
     vault: Arc<dyn Vault>,
@@ -72,7 +76,11 @@ pub fn release_mcp_coordinated_with_vault(
             .ok_or(ActivationError::Unavailable)?
             .to_owned(),
     );
-    if let Some((identity, binding)) = transactions.pending_codex_metadata()? {
+    if transactions.has_antigravity_pending()? {
+        let roots = AntigravityRoots::capture(seiri, antigravity, claude, codex, agents, home)?;
+        FileTransactions::open_antigravity_with_keys(roots, vault.clone())?
+            .release_antigravity_pending(true)?;
+    } else if let Some((identity, binding)) = transactions.pending_codex_metadata()? {
         if let Some(binding) = binding {
             let detached = FileTransactions::open_detached_codex_state(
                 seiri,

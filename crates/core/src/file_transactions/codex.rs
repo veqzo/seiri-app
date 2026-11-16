@@ -290,13 +290,21 @@ impl FileTransactions {
     }
 
     pub(super) fn agent(&self) -> Option<TransactionAgent> {
-        self.codex.as_ref().map(|_| TransactionAgent::Codex)
+        self.codex
+            .as_ref()
+            .map(|_| TransactionAgent::Codex)
+            .or_else(|| {
+                self.antigravity
+                    .as_ref()
+                    .map(|_| TransactionAgent::Antigravity)
+            })
     }
 
     pub(crate) fn scope_identity(&self) -> Option<(u64, u64)> {
         self.codex
             .as_ref()
             .map(|scope| scope.identity)
+            .or_else(|| self.antigravity.as_ref().map(|scope| scope.identity))
             .or_else(|| self.project.as_ref().map(|scope| scope.identity))
     }
 
@@ -308,6 +316,14 @@ impl FileTransactions {
     }
 
     pub(super) fn admit_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
+        // The Antigravity target belongs to exactly its own scope.
+        if self.antigravity.is_some() || *target == TargetFile::AntigravityMcpConfig {
+            return if self.antigravity.is_some() && *target == TargetFile::AntigravityMcpConfig {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
         if self.detached_codex() {
             return if *target == TargetFile::CodexState {
                 Ok(())
@@ -356,6 +372,20 @@ impl FileTransactions {
         manifest: &Manifest,
         historical: bool,
     ) -> Result<(), TransactionError> {
+        if self.antigravity.is_some() {
+            let valid = manifest.version == 9
+                && manifest.agent == Some(TransactionAgent::Antigravity)
+                && manifest.identity == self.scope_identity()
+                && manifest.skill_root.is_none()
+                && manifest.project.is_none()
+                && manifest.entries.len() == 1
+                && manifest.entries[0].target == TargetFile::AntigravityMcpConfig;
+            return if valid {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
         let historical_absence = if historical {
             match (
                 manifest.skill_root,

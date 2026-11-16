@@ -155,6 +155,7 @@ pub async fn release_mcp_ownership(
             &home.join(".claude"),
             &codex,
             &home.join(".agents"),
+            &home.join(".gemini").join("config"),
             &home,
             acknowledged,
             Arc::new(seiri_core::mcp::NativeSecretStore),

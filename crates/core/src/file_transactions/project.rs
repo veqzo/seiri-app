@@ -213,7 +213,10 @@ impl FileTransactions {
         create: bool,
     ) -> Result<Option<(Dir, PathBuf)>, TransactionError> {
         self.admit_target(target)?;
-        if *target == TargetFile::CodexMcpConfig {
+        if matches!(
+            target,
+            TargetFile::CodexMcpConfig | TargetFile::AntigravityMcpConfig
+        ) {
             return Err(TransactionError::Invalid);
         }
         if matches!(
@@ -253,6 +256,7 @@ impl FileTransactions {
             TargetFile::SkillLink { .. }
             | TargetFile::McpConfig
             | TargetFile::CodexMcpConfig
+            | TargetFile::AntigravityMcpConfig
             | TargetFile::CodexState
             | TargetFile::CodexInstructions
             | TargetFile::CodexSkill { .. }
@@ -313,6 +317,9 @@ impl FileTransactions {
     ) -> Result<(), TransactionError> {
         if self.codex.is_some() {
             return self.clean_codex_temporary(id);
+        }
+        if self.antigravity.is_some() {
+            return self.clean_antigravity_temporary(id);
         }
         if self.project.is_none() {
             return Ok(());

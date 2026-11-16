@@ -183,12 +183,8 @@ impl TransactionArchive {
                 self.key.get_or_init(|| key)
             }
         };
-        let mut plain = if *target == TargetFile::CodexMcpConfig {
-            backup_crypto::ConfigBackupContext::open(
-                &codex_context(&self.id, index, before),
-                key,
-                sealed,
-            )
+        let mut plain = if let Some(context) = config_context(target, &self.id, index, before) {
+            backup_crypto::ConfigBackupContext::open(&context, key, sealed)
         } else {
             backup_crypto::open(key, &self.id, index, before, sealed)
         }
@@ -210,8 +206,8 @@ pub(super) fn stored<'a>(
         return Ok(Cow::Borrowed(bytes));
     }
     let key = key.ok_or(TransactionError::Keyring)?;
-    let mut sealed = if *target == TargetFile::CodexMcpConfig {
-        codex_context(id, index, before).seal(key, bytes)
+    let mut sealed = if let Some(context) = config_context(target, id, index, before) {
+        context.seal(key, bytes)
     } else {
         backup_crypto::seal(key, id, index, before, bytes)
     }
@@ -219,9 +215,21 @@ pub(super) fn stored<'a>(
     Ok(Cow::Owned(std::mem::take(&mut *sealed)))
 }
 
-fn codex_context(id: &str, index: usize, before: bool) -> backup_crypto::ConfigBackupContext<'_> {
-    backup_crypto::ConfigBackupContext {
-        target: backup_crypto::ConfigBackupTarget::CodexMcp,
+/// The agent-bound BK2 context of a Codex or Antigravity config target. The legacy
+/// Claude `mcpConfig` keeps its own envelope.
+fn config_context<'a>(
+    target: &TargetFile,
+    id: &'a str,
+    index: usize,
+    before: bool,
+) -> Option<backup_crypto::ConfigBackupContext<'a>> {
+    let target = match target {
+        TargetFile::CodexMcpConfig => backup_crypto::ConfigBackupTarget::CodexMcp,
+        TargetFile::AntigravityMcpConfig => backup_crypto::ConfigBackupTarget::AntigravityMcp,
+        _ => return None,
+    };
+    Some(backup_crypto::ConfigBackupContext {
+        target,
         transaction: id,
         entry_index: index,
         side: if before {
@@ -229,5 +237,5 @@ fn codex_context(id: &str, index: usize, before: bool) -> backup_crypto::ConfigB
         } else {
             backup_crypto::ConfigBackupSide::After
         },
-    }
+    })
 }

@@ -1,40 +1,17 @@
-//! Antigravity root binding and secret-safe config snapshots (ADR 0034).
+//! Fixed, explicitly scoped Antigravity `mcp_config.json` transactions (ADR 0034).
+//! Publication and undo to recorded bytes use the guarded handle-relative rename.
+//! There is no handle-bound unlink, so removing the live config fails closed.
 use super::*;
-use crate::backup_crypto::{ConfigBackupContext, ConfigBackupSide, ConfigBackupTarget};
 
-const CONFIG_LIMIT: usize = 1024 * 1024;
+const CONFIG: &str = "mcp_config.json";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AntigravityManifest {
-    version: u8,
-    agent: AntigravityAgent,
-    identity: (u64, u64),
-    id: String,
-    entries: Vec<AntigravityEntry>,
+pub(super) struct AntigravityScope {
+    roots: AntigravityRoots,
+    pub(super) identity: (u64, u64),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum AntigravityAgent {
-    Antigravity,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AntigravityEntry {
-    target: AntigravityTarget,
-    before: Option<usize>,
-    after: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum AntigravityTarget {
-    AntigravityMcpConfig,
-}
-
-/// Trusted native roots. Constructing this binding does not enable file writes.
+/// Trusted native roots. The order is Seiri, Antigravity, Claude, Codex, shared
+/// agents and home.
 pub struct AntigravityRoots {
     paths: [PathBuf; 6],
     identities: [(u64, u64); 6],
@@ -107,75 +84,177 @@ impl AntigravityRoots {
         self.recheck()?;
         Ok(bytes)
     }
+}
 
-    /// Authenticates and reads one side of a bound version 9 archive.
-    /// This read-only operation does not authorize activation or recovery writes.
-    pub fn read_archive_side(
-        &self,
-        id: &str,
-        before: bool,
-        key: &[u8; 32],
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, TransactionError> {
-        if !valid_id(id) {
-            return Err(TransactionError::Invalid);
-        }
-        self.recheck()?;
-        let seiri = safe_fs::open_root(&self.paths[0]).map_err(unavailable)?;
-        if folder_identity(&seiri).map_err(unavailable)? != self.identities[0] {
+impl FileTransactions {
+    /// Native trusted roots only. This does not discover or activate a profile.
+    pub fn open_antigravity_with_keys(
+        roots: AntigravityRoots,
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        roots.recheck()?;
+        // The scope's agent folder takes the place of the Claude root.
+        let mut transactions = Self::open(&roots.paths[0], &roots.paths[1])?;
+        let identity = folder_identity(&transactions.claude).map_err(unavailable)?;
+        if identity != roots.identities[1]
+            || folder_identity(&transactions.seiri).map_err(unavailable)? != roots.identities[0]
+        {
             return Err(TransactionError::Conflict);
         }
-        let record = safe_fs::open_dir(&seiri, &Path::new("backups").join(id).join("activation"))
-            .map_err(unavailable)?;
-        let bytes = safe_fs::read(&record, Path::new("manifest.json"), MAX_MANIFEST)
-            .map_err(unavailable)?;
-        let manifest: AntigravityManifest =
-            serde_json::from_slice(&bytes).map_err(|_| TransactionError::Invalid)?;
-        if manifest.version != 9
-            || !matches!(manifest.agent, AntigravityAgent::Antigravity)
-            || manifest.identity != self.identities[1]
-            || manifest.id != id
-            || manifest.entries.len() != 1
-        {
-            return Err(TransactionError::Invalid);
-        }
-        let entry = &manifest.entries[0];
-        if !matches!(entry.target, AntigravityTarget::AntigravityMcpConfig)
-            || [entry.before, entry.after]
-                .into_iter()
-                .flatten()
-                .any(|length| length > CONFIG_LIMIT)
-        {
-            return Err(TransactionError::Invalid);
-        }
-        let length = if before { entry.before } else { entry.after };
-        let result = if let Some(length) = length {
-            let dir = child(&record, if before { "before" } else { "after" }, false)?;
-            let sealed = safe_fs::read_zeroized(&dir, Path::new("0.bin"), length + OVERHEAD)
-                .map_err(unavailable)?;
-            if sealed.len() != length + OVERHEAD {
-                return Err(TransactionError::Invalid);
-            }
-            let context = ConfigBackupContext {
-                target: ConfigBackupTarget::AntigravityMcp,
-                transaction: id,
-                entry_index: 0,
-                side: if before {
-                    ConfigBackupSide::Before
-                } else {
-                    ConfigBackupSide::After
-                },
-            };
-            // This opens an in-memory envelope, not a filesystem path.
-            let decrypt = ConfigBackupContext::open;
-            let bytes = decrypt(&context, key, &sealed).map_err(|_| TransactionError::Invalid)?;
-            if bytes.len() != length {
-                return Err(TransactionError::Invalid);
-            }
-            Some(bytes)
-        } else {
-            None
-        };
-        self.recheck()?;
-        Ok(result)
+        transactions.keys = Some(keys);
+        transactions.antigravity = Some(AntigravityScope { roots, identity });
+        Ok(transactions)
     }
+
+    /// True when the shared pending pointer belongs to an Antigravity record.
+    pub(crate) fn has_antigravity_pending(&self) -> Result<bool, TransactionError> {
+        Ok(self
+            .pending()?
+            .is_some_and(|pending| pending.agent == Some(TransactionAgent::Antigravity)))
+    }
+
+    /// Rechecks every bound root and returns the bound config folder.
+    fn antigravity_root(&self) -> Result<Dir, TransactionError> {
+        let scope = self.antigravity.as_ref().ok_or(TransactionError::Invalid)?;
+        scope.roots.recheck()?;
+        let root = safe_fs::open_root(&scope.roots.paths[1]).map_err(unavailable)?;
+        if folder_identity(&root).map_err(unavailable)? != scope.identity {
+            return Err(TransactionError::Conflict);
+        }
+        Ok(root)
+    }
+
+    /// Removing the live config has no handle-bound primitive, so a change that would
+    /// remove it is refused before any backup record exists.
+    pub(super) fn check_antigravity_changes(
+        &self,
+        changes: &[FileChange],
+    ) -> Result<(), TransactionError> {
+        if self.antigravity.is_some()
+            && changes
+                .iter()
+                .any(|change| change.replacement.is_none() && change.expected.is_some())
+        {
+            return Err(TransactionError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_antigravity(&self) -> Result<Option<Vec<u8>>, TransactionError> {
+        let root = self.antigravity_root()?;
+        match safe_fs::read_antigravity_config(&root) {
+            Ok(mut bytes) => Ok(Some(std::mem::take(&mut *bytes))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                Err(TransactionError::Limit)
+            }
+            Err(_) => Err(TransactionError::Invalid),
+        }
+    }
+
+    /// Removes only the exact reserved temporary of a validated transaction.
+    pub(super) fn clean_antigravity_temporary(&self, id: &str) -> Result<(), TransactionError> {
+        let root = self.antigravity_root()?;
+        let temporary = temporary_name(id)?;
+        match root.symlink_metadata(&temporary) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(unavailable(error)),
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.is_symlink()
+                    || cap_fs_ext::MetadataExt::nlink(&metadata) != 1
+                {
+                    return Err(TransactionError::Invalid);
+                }
+                #[cfg(windows)]
+                {
+                    use cap_std::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return Err(TransactionError::Invalid);
+                    }
+                }
+                drop(self.antigravity_root()?);
+                root.remove_file(&temporary).map_err(unavailable)
+            }
+        }
+    }
+
+    /// Publishes `bytes` only while the config still holds `expected`. `None` never
+    /// removes the live config; it fails closed.
+    pub(super) fn write_antigravity_with(
+        &self,
+        bytes: Option<&[u8]>,
+        expected: &Option<Vec<u8>>,
+        after_flush: impl FnOnce(),
+    ) -> Result<(), TransactionError> {
+        let pending = self.pending()?.ok_or(TransactionError::RecoveryRequired)?;
+        if !self.matches_pending(&pending) {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let Some(bytes) = bytes else {
+            return Err(TransactionError::Conflict);
+        };
+        let root = self.antigravity_root()?;
+        let temporary = temporary_name(&pending.id)?;
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = root.open_with(&temporary, &options).map_err(unavailable)?;
+        let result = (|| {
+            file.write_all(bytes).map_err(unavailable)?;
+            file.sync_all().map_err(unavailable)?;
+            drop(file);
+            after_flush();
+            // Rechecks the expected bytes and the bound roots right before the rename.
+            self.check_target(&TargetFile::AntigravityMcpConfig, expected)?;
+            root.rename(&temporary, &root, CONFIG).map_err(unavailable)
+        })();
+        if result.is_err() {
+            // A failed cleanup leaves the reserved entry for recovery to handle.
+            let _ = self.clean_antigravity_temporary(&pending.id);
+        }
+        result
+    }
+
+    /// Explicit lost-key acknowledgement. Never opens or decrypts the live config and
+    /// keeps the shared key marker. The pending pointer is cleared last.
+    pub fn release_antigravity_pending(&self, acknowledge: bool) -> Result<(), TransactionError> {
+        if !acknowledge || self.antigravity.is_none() {
+            return Err(TransactionError::Invalid);
+        }
+        let _lock = self.lock()?;
+        self.refuse_antigravity_state()?;
+        let Some(pending) = self.pending()? else {
+            return Ok(());
+        };
+        if !self.matches_pending(&pending) {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let archive = self.archive(&pending.id, false)?;
+        if !self.backup_key_unreadable()? {
+            return Err(TransactionError::Conflict);
+        }
+        if marker(&archive.record, "completed")? && marker(&archive.record, "rolled-back")? {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        self.clean_antigravity_temporary(&pending.id)?;
+        if !marker(&archive.record, RELEASED)? {
+            publish(&archive.record, RELEASED, b"1")?;
+        }
+        self.clear_pending()
+    }
+}
+
+fn temporary_name(id: &str) -> Result<String, TransactionError> {
+    if !valid_id(id) {
+        return Err(TransactionError::Invalid);
+    }
+    Ok(format!(".seiri-antigravity-{id}.tmp"))
 }

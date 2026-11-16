@@ -875,19 +875,8 @@ fn link_targets_need_manifest_version_3_and_a_snapshot_id() {
         store.apply(vec![link("demo", None, Some("../x"))]).err(),
         Some(TransactionError::Invalid)
     );
-    #[cfg(unix)]
-    {
-        store.apply(vec![link("demo", None, Some(&a))]).unwrap();
-        assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(
-            store.apply(vec![link("demo", None, Some(&a))]).err(),
-            Some(TransactionError::SkillLinkUnavailable)
-        );
-        assert_eq!(linked(&store), None);
-    }
+    store.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    assert_eq!(linked(&store).as_deref(), Some(a.as_str()));
 }
 
 #[test]
@@ -1043,7 +1032,13 @@ fn skill_link_operations_keep_the_open_parent_after_path_swap() {
     fs::rename(f.0.join("claude/skills"), f.0.join("claude/old-skills")).unwrap();
     std::os::unix::fs::symlink(f.0.join("outside"), f.0.join("claude/skills")).unwrap();
     store
-        .write_link_at(&parent, "demo", Some(id.as_bytes()), &None)
+        .write_link_at(
+            &parent,
+            &store.claude_skills,
+            "demo",
+            Some(id.as_bytes()),
+            &None,
+        )
         .unwrap();
     // The link lands in the folder the handle was opened on, never in the swapped path.
     assert!(!f.0.join("outside/demo").exists());

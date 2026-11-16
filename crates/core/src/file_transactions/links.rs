@@ -52,7 +52,7 @@ impl FileTransactions {
             }
             Err(error) => return Err(error),
         };
-        self.write_link_at(&skills, name, bytes, expected)
+        self.write_link_at(&skills, &self.claude_skills, name, bytes, expected)
     }
     /// Moves the link from `expected` to `bytes` (snapshot ids) inside the verified
     /// `skills` handle. Only a Seiri link is ever removed. When the new link cannot be
@@ -60,6 +60,7 @@ impl FileTransactions {
     pub(super) fn write_link_at(
         &self,
         skills: &Dir,
+        skills_path: &Path,
         name: &str,
         bytes: Option<&[u8]>,
         expected: &Option<Vec<u8>>,
@@ -87,9 +88,11 @@ impl FileTransactions {
         let Some(id) = wanted else {
             return Ok(());
         };
-        if skill_link::create_at(skills, name, &self.link_target(id, name)).is_err() {
+        if skill_link::create_at(skills, skills_path, name, &self.link_target(id, name)).is_err() {
             if let Some(id) = old {
-                if skill_link::create_at(skills, name, &self.link_target(id, name)).is_err() {
+                if skill_link::create_at(skills, skills_path, name, &self.link_target(id, name))
+                    .is_err()
+                {
                     return Err(TransactionError::RecoveryRequired);
                 }
             }

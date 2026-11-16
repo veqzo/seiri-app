@@ -246,6 +246,8 @@ pub struct FileTransactions {
     claude: Dir,
     /// Absolute paths for the link API, which has no directory-handle variant.
     active: PathBuf,
+    /// Absolute `skills` folder of the Claude root, for junction creation on Windows.
+    claude_skills: PathBuf,
     /// The parent of the Claude root, which holds `.claude.json`.
     home: Option<Dir>,
     keys: Option<Arc<dyn Vault>>,
@@ -259,6 +261,7 @@ impl FileTransactions {
             seiri: safe_fs::open_root(seiri_root).map_err(unavailable)?,
             claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
             active: plain(seiri_root).join("active"),
+            claude_skills: plain(claude_root).join("skills"),
             home: None,
             keys: None,
             project: None,
@@ -614,35 +617,9 @@ impl FileTransactions {
         self.pending().map(|pending| pending.is_some())
     }
 
-    /// Classify a pending link rollback without reading encrypted configuration sides.
+    /// Link changes are allowed on every platform (ADR 0024), so a pending link
+    /// rollback is never blocked. Kept as one hook for the activation callers.
     pub(crate) fn pending_link_recovery_blocked(&self) -> Result<bool, TransactionError> {
-        // Only Windows still blocks link changes (see `guard_link_changes`).
-        if !cfg!(windows) {
-            return Ok(false);
-        }
-        let Some(pending) = self.pending()? else {
-            return Ok(false);
-        };
-        if !self.matches_pending(&pending) {
-            return Err(TransactionError::RecoveryRequired);
-        }
-        let archive = self.archive(&pending.id, false)?;
-        let completed = marker(&archive.record, "completed")?;
-        let rolled_back = marker(&archive.record, "rolled-back")?;
-        if completed && rolled_back {
-            return Err(TransactionError::RecoveryRequired);
-        }
-        if completed || (rolled_back && self.codex.is_none() && self.project.is_none()) {
-            return Ok(false);
-        }
-        for (index, entry) in archive.manifest.entries.iter().enumerate() {
-            if is_skill_link(&entry.target)
-                && archive.side(index, true, &entry.target)?
-                    != archive.side(index, false, &entry.target)?
-            {
-                return Ok(true);
-            }
-        }
         Ok(false)
     }
 
@@ -968,20 +945,8 @@ fn is_skill_link(target: &TargetFile) -> bool {
     )
 }
 
-/// Link creation on Windows needs the junction API with an absolute path, which is
-/// not verified natively yet. Every link change stays blocked there.
-#[cfg(windows)]
-pub(crate) fn guard_link_changes(changes: &[FileChange]) -> Result<(), TransactionError> {
-    if changes
-        .iter()
-        .any(|change| is_skill_link(&change.target) && change.expected != change.replacement)
-    {
-        return Err(TransactionError::SkillLinkUnavailable);
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
+/// Link changes are allowed on every platform (ADR 0024). Kept as one hook so the
+/// callers need no platform checks.
 pub(crate) fn guard_link_changes(_changes: &[FileChange]) -> Result<(), TransactionError> {
     Ok(())
 }

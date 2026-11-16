@@ -424,6 +424,15 @@ impl FileTransactions {
         }
     }
 
+    fn codex_skills_path(&self) -> Result<PathBuf, TransactionError> {
+        let roots = self
+            .codex
+            .as_ref()
+            .and_then(|scope| scope.profile_roots.as_ref())
+            .ok_or(TransactionError::Invalid)?;
+        Ok(roots.paths[2].join("skills"))
+    }
+
     fn codex_skills_root(&self) -> Result<Option<Dir>, TransactionError> {
         let roots = self
             .codex
@@ -511,7 +520,8 @@ impl FileTransactions {
                 Err(TransactionError::Invalid)
             };
         };
-        self.write_link_at(&skills, name, bytes, expected)
+        let path = self.codex_skills_path()?;
+        self.write_link_at(&skills, &path, name, bytes, expected)
     }
 
     pub(super) fn read_codex(&self) -> Result<Option<Vec<u8>>, TransactionError> {

@@ -1193,12 +1193,7 @@ mod cache_tests {
                     expected: current.clone(),
                     replacement,
                 };
-                let result = ensure_preview_links(&[change]);
-                if cfg!(windows) {
-                    assert_eq!(result.err(), Some(ActivationError::SkillLinkUnavailable));
-                } else {
-                    assert!(result.is_ok());
-                }
+                assert!(ensure_preview_links(&[change]).is_ok());
             }
         }
     }

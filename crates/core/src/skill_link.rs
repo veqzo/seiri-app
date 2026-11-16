@@ -31,7 +31,12 @@ pub(crate) fn inspect_at(parent: &Dir, name: &str) -> io::Result<LinkState> {
     match parent.symlink_metadata(name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LinkState::Missing),
         Err(error) => Err(error),
-        Ok(_) => parent.read_link_contents(name).map(LinkState::Link),
+        Ok(metadata) => match parent.read_link_contents(name) {
+            Ok(target) => Ok(LinkState::Link(target)),
+            // A real file or folder is not a reparse point and has no link target.
+            Err(_) if !metadata.file_type().is_symlink() => Ok(LinkState::Other),
+            Err(error) => Err(error),
+        },
     }
 }
 

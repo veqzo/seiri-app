@@ -37,9 +37,12 @@ impl AntigravityInventory {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, InvalidRoot> {
         let root = root.into();
         if !root.is_absolute()
-            || root
-                .components()
-                .any(|part| matches!(part, Component::ParentDir))
+            || root.components().any(|part| match part {
+                Component::ParentDir => true,
+                // Verbatim `\?\` paths report `..` as a normal component.
+                Component::Normal(name) => name == "..",
+                _ => false,
+            })
         {
             return Err(InvalidRoot);
         }

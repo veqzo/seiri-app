@@ -470,6 +470,8 @@ fn coordinated_release_clears_codex_ownership_even_if_home_moved() {
     )
     .is_err());
     *vault.0.lock().unwrap() = None;
+    // Windows refuses to rename a folder while a handle to it is open.
+    drop(store);
     fs::rename(f.0.join("codex"), f.0.join("moved-codex")).unwrap();
     crate::activation_apply::release_mcp_coordinated_with_vault(
         &f.0.join("seiri"),

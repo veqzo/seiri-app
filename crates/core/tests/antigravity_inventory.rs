@@ -94,7 +94,12 @@ fn validates_roots_and_reports_missing_or_wrong_types() {
     assert!(AntigravityInventory::new("relative").is_err());
     let fixture = Fixture::new();
     let root = fixture.path().canonicalize().unwrap();
-    assert!(AntigravityInventory::new(root.join("a/../b")).is_err());
+    assert!(AntigravityInventory::new(std::path::PathBuf::from(format!(
+        "{}{sep}a{sep}..{sep}b",
+        root.display(),
+        sep = std::path::MAIN_SEPARATOR
+    )))
+    .is_err());
     let missing = AntigravityInventory::new(root.join("missing"))
         .unwrap()
         .scan();

@@ -94,6 +94,12 @@ fn cached_codex_plan_rejects_replaced_root_before_any_write() {
         prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
     let mut cache = PlanCache::default();
     let token = cache.replace_codex(draft).unwrap().token.unwrap();
+    // Windows refuses to rename a folder while the cached plan holds a handle to it,
+    // which already blocks the replacement; only other systems can test the swap.
+    if cfg!(windows) {
+        assert!(fs::rename(f.root.join("codex"), f.root.join("old-codex")).is_err());
+        return;
+    }
     fs::rename(f.root.join("codex"), f.root.join("old-codex")).unwrap();
     fs::create_dir(f.root.join("codex")).unwrap();
     assert!(cache

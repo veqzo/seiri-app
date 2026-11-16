@@ -58,6 +58,7 @@ fn effective_skill_mode(_mode: SkillMode, _windows: bool) -> SkillMode {
 pub enum ActivationError {
     Expired,
     Unsupported,
+    InstructionSections,
     SettingsKey,
     SettingsFile,
     Unavailable,
@@ -82,6 +83,7 @@ impl std::fmt::Display for ActivationError {
         f.write_str(match self {
             Self::Expired => "This activation preview expired or was already used. Refresh the preview before trying again.",
             Self::Unsupported => "Activation supports global Claude file profiles only. Remove tool rules, unsupported filenames and empty-only skill directories before retrying.",
+            Self::InstructionSections => "The instruction file has invalid or ambiguous section markers, or the existing CLAUDE.md or AGENTS.md contains Seiri section markers or is not valid UTF-8. Fix the markers, then refresh the preview.",
             Self::SettingsKey => "Claude settings in a profile may set only model, outputStyle and language (non-empty text up to 128 characters) and alwaysThinkingEnabled (true or false). Remove other settings keys before retrying.",
             Self::SettingsFile => "~/.claude/settings.json cannot be changed safely. It must be a plain file with a strict JSON object, unique top-level keys and at most 256 KiB. Fix the file, then refresh the preview.",
             Self::Unavailable => "Activation data is unavailable or unsafe. Check local files and backups, then refresh the preview.",
@@ -685,7 +687,7 @@ fn plan_files(
                 .as_ref()
                 .is_some_and(|bytes| has_instruction_sections(bytes))
         {
-            return Err(ActivationError::Unsupported);
+            return Err(ActivationError::InstructionSections);
         }
         let index = changes.len();
         let restoring = wanted.is_none();
@@ -932,7 +934,7 @@ fn desired_agent_files(
             .and_then(|(_, bytes)| bytes)
             .ok_or(ActivationError::Unavailable)?;
         let rendered = crate::instruction_sections::render(&source, agent)
-            .map_err(|_| ActivationError::Unsupported)?;
+            .map_err(|_| ActivationError::InstructionSections)?;
         insert(
             &mut desired,
             if agent == AgentId::Codex {

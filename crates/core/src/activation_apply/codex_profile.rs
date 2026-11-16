@@ -403,7 +403,7 @@ fn plan_files(
                 .as_ref()
                 .is_some_and(|bytes| super::has_instruction_sections(bytes))
         {
-            return Err(ActivationError::Unsupported);
+            return Err(ActivationError::InstructionSections);
         }
         let index = changes.len();
         let restoring = wanted.is_none();

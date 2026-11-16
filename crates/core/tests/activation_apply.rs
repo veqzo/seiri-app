@@ -120,6 +120,58 @@ fn instruction_sections_filter_restore_and_block_invalid_or_foreign_markers() {
 }
 
 #[test]
+fn rendered_instructions_are_byte_exact_and_undo_returns_to_the_baseline() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.profile("b", "instructions='plain'");
+    let marked = "é common\r\n<!-- seiri:agent=claude -->\nC1\r\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nX\n<!-- /seiri -->\n<!-- seiri:agent=claude -->\r\nC2\n<!-- /seiri -->\ntail\r\nno final newline";
+    let plain = "終 plain\r\nmixed\nno final newline";
+    f.file("seiri/library/instructions/first.md", marked);
+    f.file("seiri/library/instructions/plain.md", plain);
+    f.file("claude/CLAUDE.md", "foreign\r\n");
+    let a = f.apply("a");
+    let rendered = "é common\r\nC1\r\nC2\ntail\r\nno final newline".as_bytes();
+    assert_eq!(f.bytes("claude/CLAUDE.md"), rendered);
+    let b = f.apply("b");
+    assert_eq!(f.bytes("claude/CLAUDE.md"), plain.as_bytes());
+    let again = f.apply("a");
+    assert_eq!(f.bytes("claude/CLAUDE.md"), rendered);
+    f.undo(&again).unwrap();
+    assert_eq!(f.bytes("claude/CLAUDE.md"), plain.as_bytes());
+    f.undo(&b).unwrap();
+    assert_eq!(f.bytes("claude/CLAUDE.md"), rendered);
+    f.undo(&a).unwrap();
+    assert_eq!(f.bytes("claude/CLAUDE.md"), b"foreign\r\n");
+}
+
+#[test]
+fn invalid_markers_block_with_a_clear_message_and_change_nothing() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.file("claude/CLAUDE.md", "foreign");
+    for source in [
+        "<!-- seiri:agent=claude -->\nunclosed",
+        "<!-- seiri:agent=other -->\nx\n<!-- /seiri -->",
+        "<!-- seiri:agent=claude -->\n<!-- seiri:agent=codex -->\n<!-- /seiri -->",
+        "```\n<!--seiri:agent=claude -->\n```",
+        "a\rb",
+    ] {
+        f.file("seiri/library/instructions/first.md", source);
+        let draft = f.draft("a");
+        assert!(draft.plan.is_none(), "{source:?}");
+        assert!(
+            draft
+                .view
+                .blockers
+                .contains(&ActivationError::InstructionSections.to_string()),
+            "{source:?}: {:?}",
+            draft.view.blockers
+        );
+        assert_eq!(f.bytes("claude/CLAUDE.md"), b"foreign");
+    }
+}
+
+#[test]
 fn switches_a_b_a_and_restores_foreign_baselines_and_unrelated_files() {
     let f = Fixture::new();
     f.profile("a", "commands=['alpha']\ninstructions='first'");

@@ -87,7 +87,8 @@ const labels = {
 const reasons = {
   sourceUnavailable: "Library item is missing, unreadable or unsafe. Check the item and refresh.",
   targetUnavailable: "Target is unreadable or unsafe. Check the target and refresh.",
-  instructionSections: "Agent-specific instruction sections need a supported conversion.",
+  instructionSections:
+    "Instruction section markers are invalid, or the existing instruction file contains markers.",
   mcpInPlan: "Values stay in the OS keyring. The activation plan compares this server.",
 };
 function comparisonKey(preview: Preview) {

@@ -1,8 +1,8 @@
 //! Codex profile fixtures; no real agent configuration or keyring access.
 use seiri_core::{
     activation_apply::{
-        prepare_codex_with_vault, release_codex_mcp_with_vault, undo_codex_with_vault, PlanCache,
-        SkillMode,
+        prepare_codex_with_vault, release_codex_mcp_with_vault, undo_codex_with_vault,
+        ActivationError, PlanCache, SkillMode,
     },
     backup_crypto::{BackupKeyError, BackupKeys},
     file_transactions::CodexProfileRoots,
@@ -447,6 +447,63 @@ fn instruction_sections_filter_restore_and_block_invalid_or_foreign_markers() {
         assert_eq!(
             fs::read(other.root.join("codex/AGENTS.md")).unwrap(),
             foreign
+        );
+    }
+}
+
+#[test]
+fn rendered_instructions_are_byte_exact_and_undo_returns_to_the_baseline() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.profile("b", "instructions='plain'");
+    let marked = "é common\r\n<!-- seiri:agent=claude -->\nC\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nX1\r\n<!-- /seiri -->\n<!-- seiri:agent=antigravity -->\nG\n<!-- /seiri -->\n<!-- seiri:agent=codex -->\nX2\n<!-- /seiri -->\ntail\r\nno final newline";
+    let plain = "終 plain\r\nmixed\nno final newline";
+    f.file("seiri/library/instructions/first.md", marked);
+    f.file("seiri/library/instructions/plain.md", plain);
+    f.file("codex/AGENTS.md", "foreign\r\n");
+    let read = || fs::read(f.root.join("codex/AGENTS.md")).unwrap();
+    let a = f.apply("a");
+    let rendered = "é common\r\nX1\r\nX2\ntail\r\nno final newline".as_bytes();
+    assert_eq!(read(), rendered);
+    let b = f.apply("b");
+    assert_eq!(read(), plain.as_bytes());
+    let again = f.apply("a");
+    assert_eq!(read(), rendered);
+    undo_codex_with_vault(f.roots(), &again, true, f.vault.clone()).unwrap();
+    assert_eq!(read(), plain.as_bytes());
+    undo_codex_with_vault(f.roots(), &b, true, f.vault.clone()).unwrap();
+    assert_eq!(read(), rendered);
+    undo_codex_with_vault(f.roots(), &a, true, f.vault.clone()).unwrap();
+    assert_eq!(read(), b"foreign\r\n");
+}
+
+#[test]
+fn invalid_markers_block_with_a_clear_message_and_change_nothing() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='first'");
+    f.file("codex/AGENTS.md", "foreign");
+    for source in [
+        "<!-- seiri:agent=codex -->\nunclosed",
+        "<!-- seiri:agent=other -->\nx\n<!-- /seiri -->",
+        "<!-- /seiri -->",
+        "<!-- seiri :agent=codex -->\nx\n<!-- /seiri -->",
+        "a\rb",
+    ] {
+        f.file("seiri/library/instructions/first.md", source);
+        let draft =
+            prepare_codex_with_vault(&f.store(), f.roots(), "a", SkillMode::Copy, f.vault.clone());
+        assert!(draft.plan.is_none(), "{source:?}");
+        assert!(
+            draft
+                .view
+                .blockers
+                .contains(&ActivationError::InstructionSections.to_string()),
+            "{source:?}: {:?}",
+            draft.view.blockers
+        );
+        assert_eq!(
+            fs::read(f.root.join("codex/AGENTS.md")).unwrap(),
+            b"foreign"
         );
     }
 }

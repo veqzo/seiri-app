@@ -206,6 +206,7 @@ struct Entry {
 #[serde(rename_all = "lowercase")]
 enum TransactionAgent {
     Codex,
+    Antigravity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -604,6 +605,11 @@ impl FileTransactions {
                         None => pointer.project.is_some() != pointer.identity.is_some(),
                         Some(TransactionAgent::Codex) => {
                             pointer.project.is_some() || pointer.identity.is_none()
+                        }
+                        Some(TransactionAgent::Antigravity) => {
+                            pointer.project.is_some()
+                                || pointer.identity.is_none()
+                                || pointer.skill_root.is_some()
                         }
                     }
                 {

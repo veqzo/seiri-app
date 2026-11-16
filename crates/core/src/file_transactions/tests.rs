@@ -668,6 +668,24 @@ fn link_path(f: &Fixture) -> PathBuf {
     f.0.join("claude/skills/demo")
 }
 
+#[test]
+fn link_target_uses_the_canonical_seiri_root() {
+    let f = Fixture::new();
+    let store = f.store();
+    let canonical = fs::canonicalize(f.0.join("seiri")).unwrap();
+    assert_eq!(store.active, plain(&canonical).join("active"));
+    let id = snapshot(&store);
+    let target = plain(&canonical)
+        .join("active")
+        .join(&id)
+        .join("skills/demo");
+    assert_eq!(store.linked_id(&target, "demo"), Some(id));
+    assert!(matches!(
+        verify_canonical_root(&store.seiri, &f.0.join("claude")),
+        Err(TransactionError::Unavailable)
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn links_are_created_replaced_removed_and_undone() {

@@ -257,10 +257,13 @@ pub struct FileTransactions {
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
+        let seiri = safe_fs::open_root(seiri_root).map_err(unavailable)?;
+        let canonical = std::fs::canonicalize(seiri_root).map_err(unavailable)?;
+        verify_canonical_root(&seiri, &canonical)?;
         Ok(Self {
-            seiri: safe_fs::open_root(seiri_root).map_err(unavailable)?,
+            seiri,
             claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
-            active: plain(seiri_root).join("active"),
+            active: plain(&canonical).join("active"),
             claude_skills: plain(claude_root).join("skills"),
             home: None,
             keys: None,
@@ -891,6 +894,15 @@ impl FileTransactions {
             key: std::cell::OnceCell::new(),
         })
     }
+}
+fn verify_canonical_root(seiri: &Dir, canonical: &Path) -> Result<(), TransactionError> {
+    let canonical_dir = safe_fs::open_root(canonical).map_err(unavailable)?;
+    if folder_identity(seiri).map_err(unavailable)?
+        != folder_identity(&canonical_dir).map_err(unavailable)?
+    {
+        return Err(TransactionError::Unavailable);
+    }
+    Ok(())
 }
 
 /// A rollback may restore the recorded before or after value. A link swap removes the

@@ -707,6 +707,28 @@ fn links_are_created_replaced_removed_and_undone() {
     assert_eq!(linked(&store), None);
 }
 
+#[test]
+fn links_round_trip_when_the_root_is_spelled_differently() {
+    let f = Fixture::new();
+    let plain_store = f.store();
+    let (a, b) = (snapshot(&plain_store), snapshot(&plain_store));
+    let odd =
+        FileTransactions::open(&f.0.join("seiri/../seiri"), &f.0.join("claude/../claude")).unwrap();
+    assert_eq!(odd.active, plain_store.active);
+    assert_eq!(odd.claude_skills, plain_store.claude_skills);
+    odd.apply(vec![link("demo", None, Some(&a))]).unwrap();
+    // Read back through both spellings.
+    assert_eq!(linked(&plain_store).as_deref(), Some(a.as_str()));
+    assert_eq!(linked(&odd).as_deref(), Some(a.as_str()));
+    plain_store
+        .apply(vec![link("demo", Some(&a), Some(&b))])
+        .unwrap();
+    assert_eq!(linked(&odd).as_deref(), Some(b.as_str()));
+    odd.apply(vec![link("demo", Some(&b), Some(&a))]).unwrap();
+    assert_eq!(linked(&plain_store).as_deref(), Some(a.as_str()));
+    assert_eq!(linked(&odd).as_deref(), Some(a.as_str()));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_to_a_missing_snapshot_is_refused_before_any_change() {

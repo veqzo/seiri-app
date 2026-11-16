@@ -257,11 +257,16 @@ pub struct FileTransactions {
 }
 impl FileTransactions {
     pub fn open(seiri_root: &Path, claude_root: &Path) -> Result<Self, TransactionError> {
+        let seiri = safe_fs::open_root(seiri_root).map_err(unavailable)?;
+        let claude = safe_fs::open_root(claude_root).map_err(unavailable)?;
+        // Link targets use one stable spelling, whatever form the caller passed.
+        let active = stable_path(seiri_root)?.join("active");
+        let claude_skills = stable_path(claude_root)?.join("skills");
         Ok(Self {
-            seiri: safe_fs::open_root(seiri_root).map_err(unavailable)?,
-            claude: safe_fs::open_root(claude_root).map_err(unavailable)?,
-            active: plain(seiri_root).join("active"),
-            claude_skills: plain(claude_root).join("skills"),
+            seiri,
+            claude,
+            active,
+            claude_skills,
             home: None,
             keys: None,
             project: None,
@@ -907,6 +912,13 @@ fn known(change: &FileChange, current: &Option<Vec<u8>>) -> bool {
 }
 fn snapshot_id(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok().filter(|id| valid_id(id))
+}
+/// Canonical form of an existing root, without the Windows verbatim prefix.
+/// Fails closed: a root that cannot be canonicalized never gets a fallback spelling.
+fn stable_path(root: &Path) -> Result<PathBuf, TransactionError> {
+    std::fs::canonicalize(root)
+        .map(|path| plain(&path))
+        .map_err(unavailable)
 }
 /// Strips the Windows verbatim prefix, which junction targets never carry.
 fn plain(path: &Path) -> PathBuf {

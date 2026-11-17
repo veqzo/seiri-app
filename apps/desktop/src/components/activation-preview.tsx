@@ -68,6 +68,7 @@ type Operation = "apply" | "undo" | "recover" | "release" | "releaseDrift";
 const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation", release: "Release MCP ownership", releaseDrift: "Release changed Codex MCP ownership" };
 const commands = { apply: "apply_profile_activation", undo: "undo_profile_activation", recover: "recover_profile_activation", release: "release_mcp_ownership", releaseDrift: "release_codex_mcp_ownership" } satisfies Record<Operation, string>;
 const codexCommands = { apply: "apply_codex_activation", undo: "undo_codex_activation", recover: "recover_codex_activation", release: "release_mcp_ownership", releaseDrift: "release_codex_mcp_ownership" } satisfies Record<Operation, string>;
+const antigravityCommands = { apply: "apply_antigravity_activation", undo: "undo_antigravity_activation", recover: "recover_antigravity_activation", release: "release_mcp_ownership", releaseDrift: "release_codex_mcp_ownership" } satisfies Record<Operation, string>;
 // Recovery and MCP release use the global commands: the core routes recovery to the pending scope.
 const projectCommands = { ...commands, apply: "apply_project_activation", undo: "undo_project_activation" } satisfies Record<Operation, string>;
 const successMessages = {
@@ -95,9 +96,10 @@ function comparisonKey(preview: Preview) {
   return JSON.stringify({ ...preview, activation: preview.activation ? { ...preview.activation, token: null } : undefined });
 }
 
-export function ActivationPreview({ name, project, agent, onClose }: { name: string; project?: ProjectScope; agent: "claude" | "codex"; onClose: () => void }) {
+export function ActivationPreview({ name, project, agent, onClose }: { name: string; project?: ProjectScope; agent: "claude" | "codex" | "antigravity"; onClose: () => void }) {
   const codex = agent === "codex";
-  const agentName = codex ? "Codex" : "Claude Code";
+  const antigravity = agent === "antigravity";
+  const agentName = codex ? "Codex" : antigravity ? "Antigravity" : "Claude Code";
   const [request, setRequest] = useState(0);
   const [result, setResult] = useState<Preview | null>(null);
   const [error, setError] = useState("");
@@ -131,7 +133,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
     Promise.all([
       project
         ? invoke<Preview>("preview_project_activation", { project: project.id, name })
-        : invoke<Preview>(codex ? "preview_codex_activation" : "preview_profile_activation", { name }),
+        : invoke<Preview>(codex ? "preview_codex_activation" : antigravity ? "preview_antigravity_activation" : "preview_profile_activation", { name }),
       new Promise<void>((resolve) => setTimeout(resolve, request > 0 ? 350 : 0)),
     ])
       .then(([result]) => {
@@ -152,7 +154,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
         }
       });
     return () => { cancelled = true; };
-  }, [name, project, request, codex]);
+  }, [name, project, request, codex, antigravity]);
 
   function refresh() {
     setLoading(true);
@@ -183,8 +185,8 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
         : action === "undo"
           ? { transactionId: activation.undoTransaction, acknowledged: true }
           : { acknowledged: true };
-      await invoke((project ? projectCommands : codex ? codexCommands : commands)[action], project && action !== "recover" && action !== "release" && action !== "releaseDrift" ? { ...args, project: project.id } : args);
-      setActionFeedback(codex && action === "release" ? "MCP ownership released. Pending file changes were recovered." : successMessages[action]);
+      await invoke((project ? projectCommands : codex ? codexCommands : antigravity ? antigravityCommands : commands)[action], project && action !== "recover" && action !== "release" && action !== "releaseDrift" ? { ...args, project: project.id } : args);
+      setActionFeedback((codex || antigravity) && action === "release" ? "MCP ownership released. Pending file changes were recovered." : successMessages[action]);
       setConfirmation(null);
       setResult(null);
       previous.current = null;
@@ -223,13 +225,13 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
         </div>
       </div>
       <p className="profile-notice">{project ? `Compare selected files with the Claude Code files in ${project.name}.` : `Compare selected files with your global ${agentName} setup.`} This preview changes no files.</p>
-      <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? (project ? "Project plan reviewed." : codex ? "Codex plan reviewed." : `${rows.length} selected ${rows.length === 1 ? "item" : "items"} reviewed.`) : "")}</p>
+      <p role="status" aria-atomic="true" className="profile-status">{loading ? "Comparing selected files…" : feedback || (result ? (project ? "Project plan reviewed." : codex || antigravity ? `${agentName} plan reviewed.` : `${rows.length} selected ${rows.length === 1 ? "item" : "items"} reviewed.`) : "")}</p>
       {actionFeedback && <p role="status" className="activation-success">{actionFeedback}</p>}
       {actionError && <div role="alert" className="profile-error"><p>{actionError}</p><Button variant="outline" disabled={busy} onClick={refresh}>Refresh to retry</Button></div>}
       {error && <div role="alert" className="profile-error"><p>{error}</p><Button variant="outline" onClick={refresh}>Retry preview</Button></div>}
       {error && result && <p className="profile-notice">Refresh failed. Showing the previous result. Retry to check the current files.</p>}
       {result && <>
-        {rows.length === 0 ? (project || codex ? null : <p className="profile-notice">No library items selected. Close this preview and use Edit contents to select items.</p>) :
+        {rows.length === 0 ? (project || codex || antigravity ? null : <p className="profile-notice">No library items selected. Close this preview and use Edit contents to select items.</p>) :
           <ul className="activation-rows" aria-label="Selected file comparisons">
             {rows.map((row) => <li key={`${row.kind}:${row.name}`}>
               <div className="activation-row-heading"><span className="library-name" title={row.name}>{row.name}</span><span className={`activation-status activation-${row.status}`}>{labels[row.status]}</span></div>
@@ -240,6 +242,9 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
         {result.toolRulesDeferred === true && <p className="profile-notice">MCP tool rules are not compared yet.</p>}
         {activation ? <section className="activation-plan" aria-label="File activation">
           <h3>{agentName} files</h3>
+          {antigravity && <p className="profile-notice">Antigravity activation is unavailable for profiles that contain skills. Remove skills from this profile to activate it.</p>}
+          {antigravity && activation.blockers.some((blocker) => blocker.includes("without skills")) && <p className="profile-notice">To recover or undo an earlier activation, open or create an Antigravity profile without skills and preview it.</p>}
+          {antigravity && <p className="profile-notice">Antigravity config: <span className="activation-target">~/.gemini/config</span></p>}
           {codex && result.codexHome && <p className="profile-notice">Codex home: <span className="activation-target">{result.codexHome}</span>{result.codexHomeSource ? ` (${result.codexHomeSource === "environment" ? "CODEX_HOME environment variable" : result.codexHomeSource === "default" ? "default location" : result.codexHomeSource})` : ""}</p>}
           <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new {agentName} sessions.</p>
           {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
@@ -260,7 +265,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
             {activation.mcp.length > 0 && <>
               <h4>MCP servers</h4>
               <ul className="activation-file-changes" aria-label="Planned MCP changes">{activation.mcp.map((row) => <li key={row.name}><span className="activation-target">{row.name}</span><span>{mcpActions[row.action]}</span>{row.changedOutside && <span className="activation-reason">Changed outside Seiri</span>}</li>)}</ul>
-              <p className="profile-notice">Only these entries in {codex ? "Codex config.toml · mcp_servers" : project ? "~/.claude.json · projects.<project> · mcpServers" : "~/.claude.json · mcpServers"} change. Values are not shown. Other entries and keys remain untouched.</p>
+              <p className="profile-notice">Only these entries in {codex ? "Codex config.toml · mcp_servers" : antigravity ? "Antigravity mcp_config.json · mcpServers" : project ? "~/.claude.json · projects.<project> · mcpServers" : "~/.claude.json · mcpServers"} change. Values are not shown. Other entries and keys remain untouched.</p>
             </>}
           </>}
           <div className="profile-actions activation-controls">
@@ -272,7 +277,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
             {activation.mcpRelease && <Button variant="outline" disabled={busy || !!error} onClick={(event) => confirm("release", event.currentTarget)}>Release MCP ownership</Button>}
           </div>
           <p className="profile-notice" role={activation.runningSessions > 0 || activation.sessionsUnverified ? "alert" : undefined}>
-            {codex ? "Close Codex sessions and stop external editing before applying, undoing or recovering files." : activation.runningSessions > 0
+            {codex || antigravity ? `Close ${agentName} sessions and stop external editing before applying, undoing or recovering files.` : activation.runningSessions > 0
               ? `${activation.runningSessions} Claude Code ${activation.runningSessions === 1 ? "session is" : "sessions are"} running. Running sessions keep their current files; close them before applying, undoing or recovering files.`
               : activation.sessionsUnverified
                 ? "Seiri could not verify whether Claude Code sessions are running. Close them and stop external editing before applying, undoing or recovering files."
@@ -299,14 +304,14 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
                 : confirmation === "releaseDrift"
                   ? "Release ownership of the changed Codex MCP block? Its current contents remain unchanged."
                   : confirmation === "release"
-                  ? codex ? "Use this only when the MCP backup key is lost. The servers that Seiri wrote stay as your own entries. Pending file changes may be rolled back. Old MCP backups stay unreadable." : "Use this only when the MCP backup key is lost. ~/.claude.json stays as it is, and the servers that Seiri wrote stay as your own entries. Other pending file changes are rolled back. Old MCP backups stay unreadable."
+                  ? codex || antigravity ? "Use this only when the MCP backup key is lost. The servers that Seiri wrote stay as your own entries. Pending file changes may be rolled back. Old MCP backups stay unreadable." : "Use this only when the MCP backup key is lost. ~/.claude.json stays as it is, and the servers that Seiri wrote stay as your own entries. Other pending file changes are rolled back. Old MCP backups stay unreadable."
                   : "Resolve the pending transaction from its local backup? Incomplete writes are rolled back; completed writes are retained."}</p>
             {confirmation === "apply" && activation && <dl className="activation-confirm-facts">
               <div><dt>Profile</dt><dd>{activation.activeProfile ?? "None"} → {name}</dd></div>
               <div><dt>Files to change</dt><dd>{activation.changes.length}</dd></div>
             </dl>}
-            <p className="activation-session-warning">{confirmation === "release" ? "Close all Claude Code and Codex sessions and stop external editing before continuing. Pending file changes in either agent or project may be rolled back." : `Running ${agentName} sessions keep their existing context. Close them and stop external edits before continuing.`}</p>
-            <label className="activation-ack"><input type="checkbox" checked={acknowledged} disabled={!!operation} onChange={(event) => setAcknowledged(event.target.checked)} />{confirmation === "release" ? "I have closed all Claude Code and Codex sessions and stopped external editing." : `I have closed ${agentName} sessions and stopped external editing.`}</label>
+            <p className="activation-session-warning">{confirmation === "release" ? "Close all Claude Code, Codex and Antigravity sessions and stop external editing before continuing. Pending file changes in any agent or project may be rolled back." : `Running ${agentName} sessions keep their existing context. Close them and stop external edits before continuing.`}</p>
+            <label className="activation-ack"><input type="checkbox" checked={acknowledged} disabled={!!operation} onChange={(event) => setAcknowledged(event.target.checked)} />{confirmation === "release" ? "I have closed all Claude Code, Codex and Antigravity sessions and stopped external editing." : `I have closed ${agentName} sessions and stopped external editing.`}</label>
             <p role="status" className="profile-status">{operation ? "Updating files and backup state…" : ""}</p>
             <div className="profile-actions activation-controls">
               <Button variant="outline" autoFocus disabled={!!operation} onClick={() => { setConfirmation(null); setAcknowledged(false); }}>Cancel</Button>

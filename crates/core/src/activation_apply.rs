@@ -121,6 +121,12 @@ impl std::fmt::Display for ActivationError {
 pub struct PlanCache {
     cached: Option<CachedPlan>,
     codex_cached: Option<CachedCodexPlan>,
+    antigravity_cached: Option<CachedAntigravityPlan>,
+}
+struct CachedAntigravityPlan {
+    token: String,
+    created: std::time::Instant,
+    plan: AntigravityPlan,
 }
 struct CachedCodexPlan {
     token: String,
@@ -163,6 +169,40 @@ impl PlanCache {
     pub fn invalidate(&mut self) {
         self.cached = None;
         self.codex_cached = None;
+        self.antigravity_cached = None;
+    }
+    pub fn replace_antigravity(
+        &mut self,
+        draft: AntigravityDraft,
+    ) -> Result<PreparedView, ActivationError> {
+        self.invalidate();
+        let token = if let Some(plan) = draft.plan {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(|_| ActivationError::Unavailable)?;
+            let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.antigravity_cached = Some(CachedAntigravityPlan {
+                token: token.clone(),
+                created: std::time::Instant::now(),
+                plan,
+            });
+            Some(token)
+        } else {
+            None
+        };
+        Ok(PreparedView {
+            view: draft.view,
+            token,
+        })
+    }
+    pub fn take_antigravity(&mut self, token: &str) -> Result<AntigravityPlan, ActivationError> {
+        let cached = self
+            .antigravity_cached
+            .take()
+            .ok_or(ActivationError::Expired)?;
+        if token != cached.token || cached.created.elapsed() > std::time::Duration::from_secs(300) {
+            return Err(ActivationError::Expired);
+        }
+        Ok(cached.plan)
     }
     pub fn replace_codex(&mut self, draft: CodexDraft) -> Result<PreparedView, ActivationError> {
         self.invalidate();

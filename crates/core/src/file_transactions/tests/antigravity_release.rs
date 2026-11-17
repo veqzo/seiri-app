@@ -398,3 +398,41 @@ fn antigravity_skill_targets_and_new_directories_are_rejected() {
     assert!(!f.0.join("antigravity/skills").exists());
     assert!(!f.0.join(POINTER).exists());
 }
+
+#[test]
+fn skill_free_profile_exposes_pending_recovery() {
+    use crate::activation_apply::{
+        prepare_antigravity_with_vault, recover_antigravity_with_vault, SkillMode,
+    };
+    use crate::profile_store::ProfileStore;
+    let (f, vault, store, _) = pending_with(Some(b"before"), Some(b"after"));
+    drop(store);
+    f.file(
+        "seiri/profiles/blocked.toml",
+        b"name='blocked'\nscope='global'\ntargets=['antigravity']\nskills=['sample']\n",
+    );
+    f.file(
+        "seiri/profiles/rescue.toml",
+        b"name='rescue'\nscope='global'\ntargets=['antigravity']\n",
+    );
+    let profiles = ProfileStore::new(f.0.join("seiri"));
+    let blocked = prepare_antigravity_with_vault(
+        &profiles,
+        roots(&f),
+        "blocked",
+        SkillMode::Copy,
+        vault.clone(),
+    );
+    assert!(blocked.plan.is_none());
+    let rescue = prepare_antigravity_with_vault(
+        &profiles,
+        roots(&f),
+        "rescue",
+        SkillMode::Copy,
+        vault.clone(),
+    );
+    assert!(rescue.view.recovery_required);
+    recover_antigravity_with_vault(roots(&f), true, vault).unwrap();
+    assert!(!f.0.join(POINTER).exists());
+    assert_eq!(f.bytes(LIVE), b"before");
+}

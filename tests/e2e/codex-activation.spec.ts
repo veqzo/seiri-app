@@ -35,8 +35,8 @@ test("Codex preview dispatches its own commands and requires acknowledgement", a
   await dialog.getByRole("button", { name: "Undo activation" }).click();
   await expect(page.getByText("Activation undone. Previous files and active profile restored.")).toBeVisible();
   await page.getByRole("button", { name: "Release MCP ownership" }).click();
-  await expect(dialog.getByText(/Close all Claude Code and Codex sessions and stop external editing/)).toBeVisible();
-  await expect(dialog.getByText("I have closed all Claude Code and Codex sessions and stopped external editing.")).toBeVisible();
+  await expect(dialog.getByText(/Close all Claude Code, Codex and Antigravity sessions and stop external editing/)).toBeVisible();
+  await expect(dialog.getByText("I have closed all Claude Code, Codex and Antigravity sessions and stopped external editing.")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Release MCP ownership" })).toBeDisabled();
   await dialog.getByRole("checkbox").check();
   await dialog.getByRole("button", { name: "Release MCP ownership" }).click();

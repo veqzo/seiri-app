@@ -6,6 +6,7 @@
 mod activation;
 #[cfg(feature = "activation-smoke")]
 mod activation_smoke;
+mod antigravity_activation;
 mod codex_activation;
 mod doctor;
 mod first_run;
@@ -65,6 +66,10 @@ fn main() {
             activation::undo_profile_activation,
             activation::recover_profile_activation,
             activation::release_mcp_ownership,
+            antigravity_activation::preview_antigravity_activation,
+            antigravity_activation::apply_antigravity_activation,
+            antigravity_activation::undo_antigravity_activation,
+            antigravity_activation::recover_antigravity_activation,
             codex_activation::preview_codex_activation,
             codex_activation::apply_codex_activation,
             codex_activation::undo_codex_activation,

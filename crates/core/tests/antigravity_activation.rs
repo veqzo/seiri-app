@@ -624,3 +624,71 @@ fn skills_block_before_secrets_and_any_mutation() {
         .exists());
     assert!(!f.root.join("seiri/backup-key-in-use").exists());
 }
+
+#[test]
+fn cached_antigravity_plans_are_single_use_and_invalidated() {
+    use seiri_core::activation_apply::PlanCache;
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", "managed");
+    let mut cache = PlanCache::default();
+    let token = cache
+        .replace_antigravity(draft(&f, "a"))
+        .unwrap()
+        .token
+        .unwrap();
+    assert_eq!(token.len(), 32);
+    assert!(cache.take_antigravity(&token).is_ok());
+    assert!(cache.take_antigravity(&token).is_err());
+    let old = cache
+        .replace_antigravity(draft(&f, "a"))
+        .unwrap()
+        .token
+        .unwrap();
+    let new = cache
+        .replace_antigravity(draft(&f, "a"))
+        .unwrap()
+        .token
+        .unwrap();
+    assert_ne!(old, new);
+    assert!(cache.take_antigravity(&old).is_err());
+    assert!(cache.take_antigravity(&new).is_err());
+    let token = cache
+        .replace_antigravity(draft(&f, "a"))
+        .unwrap()
+        .token
+        .unwrap();
+    cache.invalidate();
+    assert!(cache.take_antigravity(&token).is_err());
+}
+
+#[test]
+fn another_skill_free_profile_can_undo_an_active_profile() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", "managed");
+    f.file("antigravity/AGENTS.md", "original");
+    let id = f.apply("a");
+    f.profile("a", "skills=['sample']");
+    assert!(draft(&f, "a").plan.is_none());
+    f.profile("rescue", "");
+    let rescue = draft(&f, "rescue");
+    assert_eq!(rescue.view.undo_transaction.as_deref(), Some(id.as_str()));
+    undo_antigravity_with_vault(f.roots(), &id, true, f.vault.clone()).unwrap();
+    assert_eq!(
+        fs::read(f.root.join("antigravity/AGENTS.md")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn activation_preview_serializes_no_absolute_root() {
+    let f = Fixture::new();
+    f.profile("a", "instructions='one'");
+    f.file("seiri/library/instructions/one.md", "managed");
+    let mut cache = seiri_core::activation_apply::PlanCache::default();
+    let preview = cache.replace_antigravity(draft(&f, "a")).unwrap();
+    let bytes = serde_json::to_string(&preview).unwrap();
+    assert!(!bytes.contains(&f.root.to_string_lossy().replace('\\', "\\\\")));
+    assert!(!bytes.contains("antigravityHome"));
+}

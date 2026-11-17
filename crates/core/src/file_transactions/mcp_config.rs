@@ -69,7 +69,10 @@ impl FileTransactions {
     /// Removes the key marker, so the next MCP apply may create a new key. It runs after
     /// every scope was released; a repeated release finds no MCP ownership and ends here.
     pub(crate) fn release_mcp_marker(&self) -> Result<(), TransactionError> {
-        self.release_mcp_marker_checked(|| self.refuse_codex_state())
+        self.release_mcp_marker_checked(|| {
+            self.refuse_codex_state()?;
+            self.refuse_antigravity_state()
+        })
     }
 
     pub(crate) fn release_mcp_marker_checked(
@@ -83,7 +86,6 @@ impl FileTransactions {
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
-        self.refuse_antigravity_state()?;
         check()?;
         match self.seiri.remove_file(KEY_MARKER) {
             Ok(()) => Ok(()),
@@ -100,7 +102,8 @@ impl FileTransactions {
         }
     }
 
-    /// Reserved for future Antigravity ownership; its contents are never opened.
+    /// Fails while an Antigravity state entry exists. Its contents are never opened.
+    /// Entry points that cannot clear Antigravity ownership use it.
     pub(crate) fn refuse_antigravity_state(&self) -> Result<(), TransactionError> {
         match self
             .seiri
@@ -110,6 +113,23 @@ impl FileTransactions {
             Err(_) => Err(TransactionError::Unavailable),
             Ok(_) => Err(TransactionError::RecoveryRequired),
         }
+    }
+
+    /// Fails closed unless the Antigravity state is absent or a plain file whose
+    /// contents conform to this agent and format version. Used by the entry points that
+    /// know how to release Antigravity ownership.
+    pub(crate) fn check_antigravity_state(&self) -> Result<(), TransactionError> {
+        let bytes = match safe_fs::read(
+            &self.seiri,
+            std::path::Path::new("antigravity-activation-state.json"),
+            2 * 1024 * 1024,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(TransactionError::RecoveryRequired),
+        };
+        crate::activation_apply::validate_antigravity_state(&bytes)
+            .map_err(|_| TransactionError::RecoveryRequired)
     }
 
     fn home(&self) -> Result<&cap_std::fs::Dir, TransactionError> {

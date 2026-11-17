@@ -18,7 +18,12 @@ impl TransactionArchive {
         before: bool,
         target: &TargetFile,
     ) -> Result<Option<Vec<u8>>, TransactionError> {
-        if self.state_only && *target != TargetFile::CodexState {
+        if self.state_only
+            && !matches!(
+                target,
+                TargetFile::CodexState | TargetFile::AntigravityState
+            )
+        {
             return Err(TransactionError::Invalid);
         }
         let entry = self
@@ -59,6 +64,16 @@ impl TransactionArchive {
             .position(|entry| entry.target == TargetFile::ActivationState)
             .ok_or(TransactionError::Invalid)?;
         self.side(index, false, &TargetFile::ActivationState)
+    }
+
+    pub(crate) fn antigravity_state_after(&self) -> Result<Option<Vec<u8>>, TransactionError> {
+        let index = self
+            .manifest
+            .entries
+            .iter()
+            .position(|entry| entry.target == TargetFile::AntigravityState)
+            .ok_or(TransactionError::Invalid)?;
+        self.side(index, false, &TargetFile::AntigravityState)
     }
 
     pub(crate) fn codex_state_after(&self) -> Result<Option<Vec<u8>>, TransactionError> {

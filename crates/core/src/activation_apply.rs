@@ -22,6 +22,13 @@ use std::{
     sync::Arc,
 };
 
+mod antigravity_profile;
+mod antigravity_state;
+pub(crate) use antigravity_state::validate as validate_antigravity_state;
+mod antigravity_undo;
+pub use antigravity_profile::{prepare_antigravity_with_vault, AntigravityDraft, AntigravityPlan};
+pub use antigravity_state::recover_antigravity_with_vault;
+pub use antigravity_undo::undo_antigravity_with_vault;
 mod codex_mcp;
 mod codex_profile;
 mod codex_state;
@@ -77,6 +84,8 @@ pub enum ActivationError {
     ProjectMcpMember,
     ProjectMcpAmbiguous,
     Secret,
+    AntigravityUnsupported,
+    AntigravityMcpFile,
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,6 +111,8 @@ impl std::fmt::Display for ActivationError {
             Self::ProjectMcpMember => "Claude Code has no entry for this project in ~/.claude.json. Open the project once in Claude Code, then refresh the preview.",
             Self::ProjectMcpAmbiguous => "More than one project entry in ~/.claude.json matches this project folder. Remove the duplicates in Claude Code, then refresh the preview.",
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
+            Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without skills, tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
+            Self::AntigravityMcpFile => "Antigravity mcp_config.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
         })
     }
 }
@@ -626,7 +637,10 @@ pub fn recover_with_vault(
     if let Some(id) = transactions.pending_project()? {
         return project::recover(seiri, claude, &id, vault);
     }
-    transactions.recover().map(|_| ()).map_err(Into::into)
+    transactions
+        .recover_legacy()
+        .map(|_| ())
+        .map_err(Into::into)
 }
 fn acknowledge(value: bool) -> Result<(), ActivationError> {
     if value {
@@ -841,17 +855,22 @@ fn desired_agent_files(
     agent: AgentId,
 ) -> Result<DesiredFiles, ActivationError> {
     let profile = document.summary();
+    let unsupported = if agent == AgentId::Antigravity {
+        ActivationError::AntigravityUnsupported
+    } else {
+        ActivationError::Unsupported
+    };
     if profile.scope != scope || profile.targets != [agent] || document.has_tool_rules() {
-        return Err(ActivationError::Unsupported);
+        return Err(unsupported);
     }
-    if agent == AgentId::Codex
+    if agent != AgentId::Claude
         && (!profile.agents.is_empty()
             || !profile.commands.is_empty()
             || document
                 .settings_table()
                 .is_some_and(|table| !table.is_empty()))
     {
-        return Err(ActivationError::Unsupported);
+        return Err(unsupported);
     }
     if profile.skills.len()
         + profile.agents.len()
@@ -891,28 +910,24 @@ fn desired_agent_files(
                     continue;
                 };
                 let target = match kind {
-                    Kind::Skill if agent == AgentId::Codex => TargetFile::CodexSkill {
-                        name: name.clone(),
-                        components: path
+                    Kind::Skill => {
+                        let name = name.clone();
+                        let components = path
                             .iter()
                             .map(|part| {
                                 part.to_str()
                                     .ok_or(ActivationError::Unsupported)
                                     .map(str::to_owned)
                             })
-                            .collect::<Result<_, _>>()?,
-                    },
-                    Kind::Skill => TargetFile::Skill {
-                        name: name.clone(),
-                        components: path
-                            .iter()
-                            .map(|part| {
-                                part.to_str()
-                                    .ok_or(ActivationError::Unsupported)
-                                    .map(str::to_owned)
-                            })
-                            .collect::<Result<_, _>>()?,
-                    },
+                            .collect::<Result<_, _>>()?;
+                        match agent {
+                            AgentId::Codex => TargetFile::CodexSkill { name, components },
+                            AgentId::Antigravity => {
+                                TargetFile::AntigravitySkill { name, components }
+                            }
+                            AgentId::Claude => TargetFile::Skill { name, components },
+                        }
+                    }
                     Kind::Agent => TargetFile::Agent { name: name.clone() },
                     _ => TargetFile::Command { name: name.clone() },
                 };
@@ -937,10 +952,10 @@ fn desired_agent_files(
             .map_err(|_| ActivationError::InstructionSections)?;
         insert(
             &mut desired,
-            if agent == AgentId::Codex {
-                TargetFile::CodexInstructions
-            } else {
-                TargetFile::Instructions
+            match agent {
+                AgentId::Codex => TargetFile::CodexInstructions,
+                AgentId::Antigravity => TargetFile::AntigravityInstructions,
+                AgentId::Claude => TargetFile::Instructions,
             },
             rendered,
         )?;

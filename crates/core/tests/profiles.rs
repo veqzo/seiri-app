@@ -43,6 +43,28 @@ fn creates_valid_profiles_and_applies_the_same_validation_to_creation() {
 }
 
 #[test]
+fn target_lists_are_capped_at_the_three_agents_and_reject_duplicates() {
+    let all = [AgentId::Claude, AgentId::Codex, AgentId::Antigravity];
+    let mut document = ProfileDocument::create("new", Scope::Global, &all).unwrap();
+    assert_eq!(document.summary().targets, all);
+    let four = [all[0], all[1], all[2], all[0]];
+    assert!(matches!(
+        ProfileDocument::create("new", Scope::Global, &four),
+        Err(ProfileError::InvalidField(ProfileField::Targets))
+    ));
+    let before = document.to_toml();
+    for targets in [&four[..], &[AgentId::Codex, AgentId::Codex][..]] {
+        assert!(matches!(
+            document.set_targets(targets),
+            Err(ProfileError::InvalidField(ProfileField::Targets))
+        ));
+    }
+    assert_eq!(document.to_toml(), before);
+    document.set_targets(&[AgentId::Antigravity]).unwrap();
+    assert_eq!(document.summary().targets, [AgentId::Antigravity]);
+}
+
+#[test]
 fn parses_minimal_profile_and_defaults_optional_references() {
     let document = ProfileDocument::parse(MINIMAL).unwrap();
     let profile = document.summary();

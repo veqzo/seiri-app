@@ -132,7 +132,7 @@ impl ProfileDocument {
         if self.summary.targets == targets {
             return Ok(());
         }
-        if targets.len() > 3 {
+        if !bounded_targets(targets) {
             return Err(ProfileError::InvalidField(ProfileField::Targets));
         }
         let mut document = self.document.clone();
@@ -160,12 +160,12 @@ impl ProfileDocument {
     }
 
     pub fn create(name: &str, scope: Scope, targets: &[AgentId]) -> Result<Self, ProfileError> {
-        // Bound caller data before allocating TOML values. At most four unique
+        // Bound caller data before allocating TOML values. At most three unique
         // agent IDs exist; parse() applies the remaining contract validation.
         if !valid_item_name(name) {
             return Err(ProfileError::InvalidField(ProfileField::Name));
         }
-        if targets.len() > 4 {
+        if !bounded_targets(targets) {
             return Err(ProfileError::InvalidField(ProfileField::Targets));
         }
         let mut document = DocumentMut::new();
@@ -308,6 +308,11 @@ impl ProfileDocument {
         *self = Self::parse(&document.to_string())?;
         Ok(())
     }
+}
+
+/// At most one entry per agent, so three at most.
+fn bounded_targets(targets: &[AgentId]) -> bool {
+    targets.len() <= 3 && targets.iter().collect::<BTreeSet<_>>().len() == targets.len()
 }
 
 fn valid_item_name(name: &str) -> bool {

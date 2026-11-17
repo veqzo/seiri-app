@@ -15,7 +15,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod antigravity;
 mod codex;
+pub use antigravity::AntigravityResolveError;
 pub use codex::CodexResolveError;
 
 pub const MAX_SECRET_BYTES: usize = 2048;

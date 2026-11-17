@@ -16,8 +16,19 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_SERVERS: usize = 512;
+const EMPTY_OBJECT: &[u8] = b"{
+}
+";
 
-#[derive(Serialize, Deserialize)]
+fn file_error(antigravity: bool) -> ActivationError {
+    if antigravity {
+        ActivationError::AntigravityMcpFile
+    } else {
+        ActivationError::McpFile
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct McpOwnership {
     /// `~/.claude.json` did not exist before Seiri wrote the first server.
@@ -26,7 +37,7 @@ pub(super) struct McpOwnership {
     created_key: bool,
     servers: Vec<OwnedServer>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct OwnedServer {
     name: String,
@@ -36,6 +47,10 @@ struct OwnedServer {
     baseline: Option<Location>,
 }
 impl McpOwnership {
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.servers.iter().map(|s| s.name.as_str())
+    }
+
     pub(super) fn valid(&self) -> bool {
         let mut seen = BTreeSet::new();
         let location = |location: &Location| {
@@ -109,17 +124,7 @@ pub(super) fn plan(
     }
     check_os(scope, std::env::consts::OS)?;
     let resolved = resolve(seiri, names, vault)?;
-    let current =
-        Zeroizing::new(
-            transactions
-                .read(&TargetFile::McpConfig)
-                .map_err(|error| match error {
-                    TransactionError::RecoveryRequired => ActivationError::RecoveryRequired,
-                    TransactionError::Unavailable => ActivationError::Unavailable,
-                    _ => ActivationError::McpFile,
-                })?,
-        );
-    charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
+    let current = read_current(transactions, &TargetFile::McpConfig, archives)?;
     if scope != Scope::Global {
         mcp_overlay::check_project(current.as_deref(), scope).map_err(|error| match error {
             ScopeError::File => ActivationError::McpFile,
@@ -127,6 +132,101 @@ pub(super) fn plan(
             ScopeError::Ambiguous => ActivationError::ProjectMcpAmbiguous,
         })?;
     }
+    plan_resolved(
+        &TargetFile::McpConfig,
+        scope,
+        current,
+        resolved,
+        owned,
+        archives,
+        id,
+        view,
+        changes,
+    )
+}
+
+/// The Antigravity `mcp_config.json` change ([ADR 0036]). The live file is read and
+/// validated before the library is touched, so a file that cannot be edited blocks
+/// before any secret is read.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_antigravity(
+    transactions: &FileTransactions,
+    vault: &dyn Vault,
+    seiri: &Path,
+    names: &[String],
+    owned: Option<McpOwnership>,
+    archives: &mut Archives<'_>,
+    id: &str,
+    view: &mut ActivationView,
+    changes: &mut Vec<FileChange>,
+) -> Result<McpPlan, ActivationError> {
+    if names.is_empty() && owned.is_none() {
+        return Ok(McpPlan {
+            ownership: None,
+            resolved: BTreeMap::new(),
+        });
+    }
+    if names.len() > MAX_SERVERS {
+        return Err(ActivationError::Limit);
+    }
+    let current = read_current(transactions, &TargetFile::AntigravityMcpConfig, archives)?;
+    if let Some(bytes) = current.as_deref() {
+        mcp_overlay::validate(bytes, Scope::Global)
+            .map_err(|_| ActivationError::AntigravityMcpFile)?;
+    }
+    let resolved = resolve_antigravity(seiri, names, vault)?;
+    plan_resolved(
+        &TargetFile::AntigravityMcpConfig,
+        Scope::Global,
+        current,
+        resolved,
+        owned,
+        archives,
+        id,
+        view,
+        changes,
+    )
+}
+
+/// The resolved Antigravity values, one compact JSON object per server.
+pub(super) fn resolve_antigravity(
+    seiri: &Path,
+    names: &[String],
+    vault: &dyn Vault,
+) -> Result<BTreeMap<String, Bytes>, ActivationError> {
+    McpLibrary::new(seiri.to_owned())
+        .resolve_antigravity_profile(names, vault)
+        .map_err(|_| ActivationError::McpUnavailable)
+}
+
+fn read_current(
+    transactions: &FileTransactions,
+    target: &TargetFile,
+    archives: &mut Archives<'_>,
+) -> Result<Zeroizing<Option<Vec<u8>>>, ActivationError> {
+    let current = Zeroizing::new(transactions.read(target).map_err(|error| match error {
+        TransactionError::RecoveryRequired => ActivationError::RecoveryRequired,
+        TransactionError::Unavailable => ActivationError::Unavailable,
+        _ if *target == TargetFile::AntigravityMcpConfig => ActivationError::AntigravityMcpFile,
+        _ => ActivationError::McpFile,
+    })?);
+    charge(archives.reads, current.as_ref().map_or(0, Vec::len))?;
+    Ok(current)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_resolved(
+    target: &TargetFile,
+    scope: Scope<'_>,
+    current: Zeroizing<Option<Vec<u8>>>,
+    resolved: BTreeMap<String, Bytes>,
+    owned: Option<McpOwnership>,
+    archives: &mut Archives<'_>,
+    id: &str,
+    view: &mut ActivationView,
+    changes: &mut Vec<FileChange>,
+) -> Result<McpPlan, ActivationError> {
+    let antigravity = *target == TargetFile::AntigravityMcpConfig;
     let index = changes.len();
     let (servers, created) = match owned {
         Some(owned) => (owned.servers, Some((owned.created_file, owned.created_key))),
@@ -139,6 +239,7 @@ pub(super) fn plan(
         let written = value(
             archives,
             &mut sides,
+            target,
             scope,
             &server.written,
             false,
@@ -147,7 +248,17 @@ pub(super) fn plan(
         let baseline = server
             .baseline
             .as_ref()
-            .map(|location| value(archives, &mut sides, scope, location, true, &server.name))
+            .map(|location| {
+                value(
+                    archives,
+                    &mut sides,
+                    target,
+                    scope,
+                    location,
+                    true,
+                    &server.name,
+                )
+            })
             .transpose()?;
         values.push((written, baseline));
     }
@@ -160,8 +271,12 @@ pub(super) fn plan(
             baseline: baseline.as_deref().map(|baseline| &baseline[..]),
         })
         .collect();
-    let mut outcome = mcp_overlay::plan(current.as_deref(), scope, &resolved, &owned, created)
-        .map_err(|_| ActivationError::McpFile)?;
+    let mut outcome = if antigravity {
+        mcp_overlay::plan_antigravity(current.as_deref(), scope, &resolved, &owned, created)
+    } else {
+        mcp_overlay::plan(current.as_deref(), scope, &resolved, &owned, created)
+    }
+    .map_err(|_| file_error(antigravity))?;
     let old: BTreeMap<&str, &OwnedServer> = servers
         .iter()
         .map(|server| (server.name.as_str(), server))
@@ -192,13 +307,17 @@ pub(super) fn plan(
         });
     }
     view.mcp = std::mem::take(&mut outcome.rows);
-    let replacement = outcome
-        .bytes
-        .take()
-        .map(|mut bytes| std::mem::take(&mut *bytes));
+    // The live Antigravity config is never removed (no safe unlink): an empty object stays.
+    let replacement = match outcome.bytes.take() {
+        Some(mut bytes) => Some(std::mem::take(&mut *bytes)),
+        None if antigravity && current.is_some() => Some(EMPTY_OBJECT.to_vec()),
+        None => None,
+    };
     if replacement != *current {
         view.changes.push(ChangeSummary {
-            target: if scope == Scope::Global {
+            target: if antigravity {
+                "Antigravity mcp_config.json · mcpServers"
+            } else if scope == Scope::Global {
                 "~/.claude.json · mcpServers"
             } else {
                 "~/.claude.json · project mcpServers"
@@ -213,7 +332,7 @@ pub(super) fn plan(
     }
     let mut current = current;
     changes.push(FileChange {
-        target: TargetFile::McpConfig,
+        target: target.clone(),
         expected: current.take(),
         replacement,
     });
@@ -232,6 +351,7 @@ pub(super) fn plan(
 fn value(
     archives: &mut Archives<'_>,
     sides: &mut BTreeMap<(String, usize, bool), Bytes>,
+    target: &TargetFile,
     scope: Scope<'_>,
     location: &Location,
     before: bool,
@@ -240,12 +360,7 @@ fn value(
     let key = (location.record.clone(), location.index, before);
     if !sides.contains_key(&key) {
         let mut side = archives
-            .side(
-                &location.record,
-                location.index,
-                before,
-                &TargetFile::McpConfig,
-            )?
+            .side(&location.record, location.index, before, target)?
             .ok_or(ActivationError::Unavailable)?;
         sides.insert(key.clone(), Zeroizing::new(std::mem::take(&mut side)));
     }

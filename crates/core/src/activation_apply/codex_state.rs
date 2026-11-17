@@ -23,7 +23,7 @@ pub fn recover_codex_with_vault(
 ) -> Result<(), ActivationError> {
     super::acknowledge(acknowledged)?;
     FileTransactions::open_codex_profile_with_keys(roots, vault)?
-        .recover()
+        .recover_legacy()
         .map(|_| ())
         .map_err(Into::into)
 }

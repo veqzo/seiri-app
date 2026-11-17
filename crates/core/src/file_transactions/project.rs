@@ -228,6 +228,14 @@ impl FileTransactions {
         ) {
             return self.codex_location(target);
         }
+        if matches!(
+            target,
+            TargetFile::AntigravityState
+                | TargetFile::AntigravityInstructions
+                | TargetFile::AntigravitySkill { .. }
+        ) {
+            return self.antigravity_location(target);
+        }
         let path = target.path()?;
         let Some(scope) = &self.project else {
             let root = if *target == TargetFile::ActivationState {
@@ -260,7 +268,10 @@ impl FileTransactions {
             | TargetFile::CodexState
             | TargetFile::CodexInstructions
             | TargetFile::CodexSkill { .. }
-            | TargetFile::CodexSkillLink { .. } => Err(TransactionError::Invalid),
+            | TargetFile::CodexSkillLink { .. }
+            | TargetFile::AntigravityState
+            | TargetFile::AntigravityInstructions
+            | TargetFile::AntigravitySkill { .. } => Err(TransactionError::Invalid),
         }
     }
 
@@ -319,7 +330,11 @@ impl FileTransactions {
             return self.clean_codex_temporary(id);
         }
         if self.antigravity.is_some() {
-            return self.clean_antigravity_temporary(id);
+            return if self.detached_antigravity() {
+                Ok(())
+            } else {
+                self.clean_antigravity_temporary(id)
+            };
         }
         if self.project.is_none() {
             return Ok(());

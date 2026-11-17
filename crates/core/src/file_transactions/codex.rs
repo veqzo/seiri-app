@@ -316,9 +316,15 @@ impl FileTransactions {
     }
 
     pub(super) fn admit_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
-        // The Antigravity target belongs to exactly its own scope.
-        if self.antigravity.is_some() || *target == TargetFile::AntigravityMcpConfig {
-            return if self.antigravity.is_some() && *target == TargetFile::AntigravityMcpConfig {
+        // The Antigravity targets belong to exactly their own scope.
+        if matches!(target, TargetFile::AntigravitySkill { .. }) {
+            return Err(TransactionError::Invalid);
+        }
+        if self.antigravity.is_some() || is_antigravity_target(target) {
+            return if self.antigravity.is_some()
+                && is_antigravity_target(target)
+                && (!self.detached_antigravity() || *target == TargetFile::AntigravityState)
+            {
                 Ok(())
             } else {
                 Err(TransactionError::Invalid)
@@ -350,6 +356,13 @@ impl FileTransactions {
     }
 
     pub(super) fn admit_archive_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
+        if self.detached_antigravity() {
+            return if is_antigravity_target(target) {
+                Ok(())
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
         if self.detached_codex() {
             return if matches!(
                 target,
@@ -378,13 +391,24 @@ impl FileTransactions {
                 && manifest.identity == self.scope_identity()
                 && manifest.skill_root.is_none()
                 && manifest.project.is_none()
-                && manifest.entries.len() == 1
-                && manifest.entries[0].target == TargetFile::AntigravityMcpConfig;
-            return if valid {
-                Ok(())
-            } else {
-                Err(TransactionError::Invalid)
-            };
+                && manifest.antigravity_skills.len() <= 512
+                && manifest.antigravity_skills.keys().all(|name| crate::profile_store::validate_name(name).is_ok())
+                && manifest.entries.iter().all(|entry| entry.target.path().is_ok())
+                && manifest.entries.iter().all(|entry| !matches!(&entry.target, TargetFile::AntigravitySkill { name, .. } if !manifest.antigravity_skills.contains_key(name)))
+                && manifest
+                    .entries
+                    .iter()
+                    .all(|entry| is_antigravity_target(&entry.target));
+            if !valid {
+                return Err(TransactionError::Invalid);
+            }
+            if !historical && !self.detached_antigravity() {
+                self.bind_antigravity_skills(&manifest.antigravity_skills)?;
+            }
+            return Ok(());
+        }
+        if !manifest.antigravity_skills.is_empty() {
+            return Err(TransactionError::Invalid);
         }
         let historical_absence = if historical {
             match (
@@ -648,11 +672,19 @@ impl FileTransactions {
 
     /// Explicit lost-key acknowledgement. Keeps live config and the shared key marker.
     pub fn release_codex_pending(&self, acknowledge: bool) -> Result<(), TransactionError> {
+        self.refuse_antigravity_state()?;
+        self.release_codex_pending_coordinated(acknowledge)
+    }
+
+    pub(crate) fn release_codex_pending_coordinated(
+        &self,
+        acknowledge: bool,
+    ) -> Result<(), TransactionError> {
         if !acknowledge || self.codex.is_none() {
             return Err(TransactionError::Invalid);
         }
         let _lock = self.lock()?;
-        self.refuse_antigravity_state()?;
+        self.check_antigravity_state()?;
         let Some(pending) = self.pending()? else {
             return Ok(());
         };
@@ -692,6 +724,16 @@ impl FileTransactions {
         }
         self.clear_pending()
     }
+}
+
+pub(super) fn is_antigravity_target(target: &TargetFile) -> bool {
+    matches!(
+        target,
+        TargetFile::AntigravityMcpConfig
+            | TargetFile::AntigravityState
+            | TargetFile::AntigravityInstructions
+            | TargetFile::AntigravitySkill { .. }
+    )
 }
 
 fn temporary_name(id: &str) -> Result<String, TransactionError> {

@@ -357,6 +357,7 @@ fn pretty(value: &[u8], indent: &[u8], unit: &[u8], newline: &[u8], out: &mut dy
 
 /// An edit session over one file. Each step rescans, so spans are never stale.
 struct Editor<'a> {
+    fixed_indent: bool,
     text: Bytes,
     newline: &'static [u8],
     scope: Scope<'a>,
@@ -369,6 +370,7 @@ impl<'a> Editor<'a> {
             b"\n"
         };
         Self {
+            fixed_indent: false,
             text,
             newline,
             scope,
@@ -415,13 +417,23 @@ impl<'a> Editor<'a> {
         let colon: &[u8] = if indent.is_some() { b": " } else { b":" };
         let laid = match indent {
             Some(indent) if !raw => Some(self.render(value, indent)),
+            None if self.fixed_indent && !raw => Some(self.render(value, b"    ")),
             _ => None,
         };
         let value = laid.as_deref().map_or(value, |laid| &laid[..]);
         splice(&[], 0..0, &[&key, colon, value])
     }
     fn render(&self, value: &[u8], indent: &[u8]) -> Bytes {
-        let unit = Self::unit(indent);
+        let indent = if self.fixed_indent {
+            b"    ".as_slice()
+        } else {
+            indent
+        };
+        let unit = if self.fixed_indent {
+            b"  ".as_slice()
+        } else {
+            Self::unit(indent)
+        };
         let mut size = 0;
         pretty(value, indent, unit, self.newline, &mut |part| {
             size += part.len()
@@ -521,6 +533,7 @@ impl<'a> Editor<'a> {
         if let Some(member) = servers.members.iter().find(|member| member.key == name) {
             let laid = match self.indent(member.start) {
                 Some(indent) if !raw => Some(self.render(value, &indent)),
+                None if self.fixed_indent && !raw => Some(self.render(value, b"    ")),
                 _ => None,
             };
             let value = laid.as_deref().map_or(value, |laid| &laid[..]);
@@ -599,6 +612,27 @@ pub(crate) fn plan(
     owned: &[Owned<'_>],
     created: Option<(bool, bool)>,
 ) -> Result<Outcome, FileError> {
+    plan_with_format(current, scope, wanted, owned, created, false)
+}
+
+pub(crate) fn plan_antigravity(
+    current: Option<&[u8]>,
+    scope: Scope<'_>,
+    wanted: &BTreeMap<String, Bytes>,
+    owned: &[Owned<'_>],
+    created: Option<(bool, bool)>,
+) -> Result<Outcome, FileError> {
+    plan_with_format(current, scope, wanted, owned, created, true)
+}
+
+fn plan_with_format(
+    current: Option<&[u8]>,
+    scope: Scope<'_>,
+    wanted: &BTreeMap<String, Bytes>,
+    owned: &[Owned<'_>],
+    created: Option<(bool, bool)>,
+    fixed_indent: bool,
+) -> Result<Outcome, FileError> {
     let text = match current {
         Some(bytes) => {
             validate(bytes, scope)?;
@@ -608,6 +642,7 @@ pub(crate) fn plan(
         None => return Err(FileError),
     };
     let mut editor = Editor::new(text, scope);
+    editor.fixed_indent = fixed_indent;
     let had_key = current.is_some() && editor.layout()?.servers.is_some();
     let (created_file, created_key) = match created {
         Some((file, key)) => (file || current.is_none(), key || !had_key),

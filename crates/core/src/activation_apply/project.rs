@@ -349,7 +349,7 @@ pub(super) fn recover(
         .map_err(|_| ActivationError::RecoveryRequired)?;
     FileTransactions::open_project_with_keys(seiri, claude, scope, vault)
         .map_err(|_| ActivationError::RecoveryRequired)?
-        .recover()
+        .recover_legacy()
         .map(|_| ())
         .map_err(Into::into)
 }

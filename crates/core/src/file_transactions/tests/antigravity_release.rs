@@ -322,3 +322,79 @@ fn legacy_release_entry_points_fail_closed_for_an_antigravity_record() {
     assert!(claude.release_mcp_marker().is_err());
     assert!(f.0.join(MARKER).exists());
 }
+
+#[test]
+fn profile_plaintext_recovery_and_lost_key_release_skip_the_live_config() {
+    for lost_key in [false, true] {
+        let f = fixture();
+        let vault = Arc::new(KeyVault::default());
+        let store = store(&f, &vault);
+        f.file(LIVE, b"before");
+        f.file("antigravity/AGENTS.md", b"original");
+        let changes = vec![
+            FileChange {
+                target: TargetFile::AntigravityInstructions,
+                expected: Some(b"original".to_vec()),
+                replacement: Some(b"managed".to_vec()),
+            },
+            FileChange {
+                target: TARGET,
+                expected: Some(b"before".to_vec()),
+                replacement: Some(b"after".to_vec()),
+            },
+        ];
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _ = store.apply_antigravity_named_with(
+                unique_id(),
+                changes,
+                &BTreeSet::new(),
+                |_, _| Ok(()),
+                |index| {
+                    if index == 1 {
+                        panic!("crash");
+                    }
+                    Ok(())
+                },
+            );
+        }))
+        .is_err());
+        assert_eq!(f.bytes("antigravity/AGENTS.md"), b"managed");
+        if lost_key {
+            *vault.0.lock().unwrap() = None;
+            fs::remove_file(f.0.join(LIVE)).unwrap();
+            fs::create_dir(f.0.join(LIVE)).unwrap();
+            release_all(&f, &vault).unwrap();
+            release_all(&f, &vault).unwrap();
+            assert!(f.0.join(LIVE).is_dir());
+            assert!(!f.0.join(MARKER).exists());
+        } else {
+            store.recover().unwrap();
+            assert_eq!(f.bytes(LIVE), b"before");
+        }
+        assert_eq!(f.bytes("antigravity/AGENTS.md"), b"original");
+        assert!(!f.0.join(POINTER).exists());
+    }
+}
+
+#[test]
+fn antigravity_skill_targets_and_new_directories_are_rejected() {
+    let f = fixture();
+    let vault = Arc::new(KeyVault::default());
+    let store = store(&f, &vault);
+    let result = store.apply_antigravity_named(
+        unique_id(),
+        vec![FileChange {
+            target: TargetFile::AntigravitySkill {
+                name: "sample".into(),
+                components: vec!["SKILL.md".into()],
+            },
+            expected: None,
+            replacement: Some(b"skill".to_vec()),
+        }],
+        &BTreeSet::from(["sample".into()]),
+        |_, _| panic!("must not finalize"),
+    );
+    assert!(result.is_err());
+    assert!(!f.0.join("antigravity/skills").exists());
+    assert!(!f.0.join(POINTER).exists());
+}

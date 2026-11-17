@@ -10,7 +10,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -64,6 +64,12 @@ pub enum TargetFile {
     },
     /// Fixed Antigravity `mcp_config.json`; encrypted BK2 sides (ADR 0034).
     AntigravityMcpConfig,
+    AntigravityState,
+    AntigravityInstructions,
+    AntigravitySkill {
+        name: String,
+        components: Vec<String>,
+    },
 }
 impl TargetFile {
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
@@ -75,7 +81,12 @@ impl TargetFile {
             Self::CodexMcpConfig => return Ok(PathBuf::from("config.toml")),
             Self::AntigravityMcpConfig => return Ok(PathBuf::from("mcp_config.json")),
             Self::CodexState => return Ok(PathBuf::from("codex-activation-state.json")),
-            Self::CodexInstructions => return Ok(PathBuf::from("AGENTS.md")),
+            Self::CodexInstructions | Self::AntigravityInstructions => {
+                return Ok(PathBuf::from("AGENTS.md"))
+            }
+            Self::AntigravityState => {
+                return Ok(PathBuf::from("antigravity-activation-state.json"))
+            }
             Self::McpConfig => return Ok(PathBuf::from(".claude.json")),
             Self::ActivationState => PathBuf::from("activation-state.json"),
             Self::Instructions => PathBuf::from("CLAUDE.md"),
@@ -86,7 +97,9 @@ impl TargetFile {
                 validate_name(name).map_err(|_| TransactionError::Invalid)?;
                 Path::new("skills").join(name)
             }
-            Self::Skill { name, components } | Self::CodexSkill { name, components } => {
+            Self::Skill { name, components }
+            | Self::CodexSkill { name, components }
+            | Self::AntigravitySkill { name, components } => {
                 validate_name(name).map_err(|_| TransactionError::Invalid)?;
                 if components.is_empty() || components.len() > 8 {
                     return Err(TransactionError::Invalid);
@@ -117,10 +130,12 @@ impl TargetFile {
     }
     fn limit(&self) -> usize {
         match self {
-            Self::ActivationState | Self::CodexState => MAX_MANIFEST,
+            Self::ActivationState | Self::CodexState | Self::AntigravityState => MAX_MANIFEST,
             Self::SkillLink { .. } | Self::CodexSkillLink { .. } => 80,
             Self::McpConfig | Self::CodexMcpConfig | Self::AntigravityMcpConfig => 1024 * 1024,
-            Self::Skill { components, .. } | Self::CodexSkill { components, .. }
+            Self::Skill { components, .. }
+            | Self::CodexSkill { components, .. }
+            | Self::AntigravitySkill { components, .. }
                 if components.last().is_some_and(|name| name != "SKILL.md") =>
             {
                 1024 * 1024
@@ -218,6 +233,8 @@ enum TransactionAgent {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    antigravity_skills: BTreeMap<String, (u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skill_root: Option<codex::SkillRootBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +346,10 @@ impl FileTransactions {
         {
             return Err(TransactionError::NoChanges);
         }
+        let bindings = self.antigravity_skill_identities()?;
+        if changes.iter().any(|change| matches!(&change.target, TargetFile::AntigravitySkill { name, .. } if !bindings.contains_key(name))) {
+            return Err(TransactionError::Conflict);
+        }
         self.check_antigravity_changes(&changes)?;
         for change in &changes {
             self.check(change, &change.expected)?;
@@ -351,6 +372,7 @@ impl FileTransactions {
             .transpose()?;
         let project = self.project.as_ref().map(|scope| scope.id.clone());
         let manifest = Manifest {
+            antigravity_skills: self.antigravity_skill_identities()?,
             skill_root: self.skill_root_binding(),
             agent: self.agent(),
             identity: self
@@ -481,6 +503,9 @@ impl FileTransactions {
     pub fn recover(&self) -> Result<Recovery, TransactionError> {
         self.recover_with(false)
     }
+    pub(crate) fn recover_legacy(&self) -> Result<Recovery, TransactionError> {
+        self.recover_with_guard(false, true)
+    }
 
     /// Recovery after a lost backup key: rolls back every plaintext target and
     /// leaves `~/.claude.json` as it is (ADR 0026). Never decrypts a side.
@@ -489,11 +514,21 @@ impl FileTransactions {
     }
 
     fn recover_with(&self, skip_mcp: bool) -> Result<Recovery, TransactionError> {
+        self.recover_with_guard(skip_mcp, false)
+    }
+    fn recover_with_guard(
+        &self,
+        skip_mcp: bool,
+        legacy: bool,
+    ) -> Result<Recovery, TransactionError> {
         // Legacy lost-key routing has no authority to release a Codex or Antigravity record.
         if skip_mcp && (self.codex.is_some() || self.antigravity.is_some()) {
             return Err(TransactionError::Invalid);
         }
         let _lock = self.lock()?;
+        if legacy {
+            self.refuse_antigravity_state()?;
+        }
         let Some(pending) = self.pending()? else {
             return Ok(Recovery::NothingPending);
         };
@@ -575,9 +610,19 @@ impl FileTransactions {
             }
         }
         if self.antigravity.is_some() {
-            // The exact reserved temporary is the only entry recovery may remove.
-            self.clean_antigravity_temporary(&pending.id)?;
-            if marker(&pending_archive.record, RELEASED)? {
+            let state_only = pending_archive
+                .manifest
+                .entries
+                .iter()
+                .all(|entry| entry.target == TargetFile::AntigravityState);
+            if !self.detached_antigravity() {
+                // The exact reserved temporary is the only entry recovery may remove.
+                self.clean_antigravity_temporary(&pending.id)?;
+            }
+            if marker(&pending_archive.record, RELEASED)?
+                && !self.detached_antigravity()
+                && !state_only
+            {
                 self.clear_pending()?;
                 return Ok(Recovery::Completed(TransactionRecord {
                     id: pending.id,
@@ -883,6 +928,35 @@ impl FileTransactions {
         Ok(changes)
     }
 
+    /// Read a completed Antigravity record as input to a newly scoped transaction.
+    pub(crate) fn antigravity_undo_source(
+        &self,
+        id: &str,
+        skip_mcp: bool,
+    ) -> Result<Vec<FileChange>, TransactionError> {
+        if self.antigravity.is_none() || self.detached_antigravity() {
+            return Err(TransactionError::Invalid);
+        }
+        let archive = self.committed_archive(id)?;
+        if marker(&archive.record, RELEASED)? {
+            return Err(TransactionError::Invalid);
+        }
+        let mut changes = Vec::with_capacity(archive.manifest.entries.len());
+        for (index, entry) in archive.manifest.entries.iter().enumerate() {
+            if skip_mcp && entry.target == TargetFile::AntigravityMcpConfig {
+                continue;
+            }
+            let mut change = FileChange {
+                target: entry.target.clone(),
+                expected: archive.side(index, true, &entry.target)?,
+                replacement: None,
+            };
+            change.replacement = archive.side(index, false, &entry.target)?;
+            changes.push(change);
+        }
+        Ok(changes)
+    }
+
     fn archive(&self, id: &str, historical: bool) -> Result<TransactionArchive, TransactionError> {
         if !valid_id(id) {
             return Err(TransactionError::Invalid);
@@ -931,7 +1005,7 @@ impl FileTransactions {
             manifest,
             manifest_bytes: bytes.len(),
             keys: self.keys.clone(),
-            state_only: self.detached_codex(),
+            state_only: self.detached_codex() || self.detached_antigravity(),
             key: std::cell::OnceCell::new(),
         })
     }

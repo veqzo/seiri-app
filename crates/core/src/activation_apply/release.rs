@@ -65,7 +65,7 @@ pub fn release_mcp_coordinated_with_vault(
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
     let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
-    transactions.refuse_antigravity_state()?;
+    super::antigravity_state::state_identity(seiri)?;
     if !transactions.backup_key_unreadable()? {
         return Err(ActivationError::Conflict);
     }
@@ -77,9 +77,22 @@ pub fn release_mcp_coordinated_with_vault(
             .to_owned(),
     );
     if transactions.has_antigravity_pending()? {
-        let roots = AntigravityRoots::capture(seiri, antigravity, claude, codex, agents, home)?;
-        FileTransactions::open_antigravity_with_keys(roots, vault.clone())?
-            .release_antigravity_pending(true)?;
+        let identity = transactions
+            .pending_antigravity_identity()?
+            .ok_or(ActivationError::RecoveryRequired)?;
+        let detached = FileTransactions::open_detached_antigravity_state(
+            seiri,
+            claude,
+            identity,
+            vault.clone(),
+        )?;
+        if detached.pending_antigravity_state_only()? {
+            detached.recover()?;
+        } else {
+            let roots = AntigravityRoots::capture(seiri, antigravity, claude, codex, agents, home)?;
+            FileTransactions::open_antigravity_with_keys(roots, vault.clone())?
+                .release_antigravity_pending(true)?;
+        }
     } else if let Some((identity, binding)) = transactions.pending_codex_metadata()? {
         if let Some(binding) = binding {
             let detached = FileTransactions::open_detached_codex_state(
@@ -94,11 +107,11 @@ pub fn release_mcp_coordinated_with_vault(
             } else {
                 let roots = CodexProfileRoots::capture(seiri, codex, agents, claude, home)?;
                 FileTransactions::open_codex_profile_with_keys(roots, vault.clone())?
-                    .release_codex_pending(true)?;
+                    .release_codex_pending_coordinated(true)?;
             }
         } else {
             FileTransactions::open_codex_with_keys(seiri, codex, vault.clone())?
-                .release_codex_pending(true)?;
+                .release_codex_pending_coordinated(true)?;
         }
     } else {
         match transactions.pending_project()? {
@@ -111,9 +124,12 @@ pub fn release_mcp_coordinated_with_vault(
     }
     release_claude_scopes(&transactions, &projects, seiri, claude, &vault)?;
     super::codex_state::release_state(seiri, claude, vault.clone())?;
+    super::antigravity_state::release_state(seiri, claude, vault.clone())?;
     transactions
         .release_mcp_marker_checked(|| {
-            super::codex_state::verify_released(seiri, claude, vault)
+            super::codex_state::verify_released(seiri, claude, vault.clone())
+                .map_err(|_| TransactionError::RecoveryRequired)?;
+            super::antigravity_state::verify_released(seiri, claude, vault)
                 .map_err(|_| TransactionError::RecoveryRequired)
         })
         .map_err(Into::into)

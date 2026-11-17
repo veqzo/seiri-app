@@ -2,11 +2,14 @@
 //! Publication and undo to recorded bytes use the guarded handle-relative rename.
 //! There is no handle-bound unlink, so removing the live config fails closed.
 use super::*;
+use std::sync::Mutex;
 
 const CONFIG: &str = "mcp_config.json";
 
 pub(super) struct AntigravityScope {
-    roots: AntigravityRoots,
+    /// `None` for the detached state scope, which never opens the config home.
+    roots: Option<AntigravityRoots>,
+    skills: Mutex<BTreeMap<String, Dir>>,
     pub(super) identity: (u64, u64),
 }
 
@@ -58,6 +61,10 @@ impl AntigravityRoots {
         Ok(ids)
     }
 
+    pub(crate) fn seiri_path(&self) -> &Path {
+        &self.paths[0]
+    }
+
     /// Revalidates every bound root before using a snapshot.
     pub fn recheck(&self) -> Result<(), TransactionError> {
         if Self::validate(&self.paths)? != self.identities {
@@ -102,22 +109,79 @@ impl FileTransactions {
             return Err(TransactionError::Conflict);
         }
         transactions.keys = Some(keys);
-        transactions.antigravity = Some(AntigravityScope { roots, identity });
+        transactions.antigravity = Some(AntigravityScope {
+            skills: Mutex::new(BTreeMap::new()),
+            roots: Some(roots),
+            identity,
+        });
         Ok(transactions)
     }
 
-    /// True when the shared pending pointer belongs to an Antigravity record.
+    /// A fixed state-only scope for releasing ownership when the config home moved.
+    /// It reads and writes only the Antigravity state in the Seiri root.
+    pub(crate) fn open_detached_antigravity_state(
+        seiri: &Path,
+        claude: &Path,
+        identity: (u64, u64),
+        keys: Arc<dyn Vault>,
+    ) -> Result<Self, TransactionError> {
+        let mut store = Self::open_with_keys(seiri, claude, keys)?;
+        store.antigravity = Some(AntigravityScope {
+            skills: Mutex::new(BTreeMap::new()),
+            roots: None,
+            identity,
+        });
+        Ok(store)
+    }
+
+    pub(super) fn detached_antigravity(&self) -> bool {
+        self.antigravity
+            .as_ref()
+            .is_some_and(|scope| scope.roots.is_none())
+    }
+
+    /// True when the pending record changes only the Antigravity state.
+    pub(crate) fn pending_antigravity_state_only(&self) -> Result<bool, TransactionError> {
+        if !self.detached_antigravity() {
+            return Err(TransactionError::Invalid);
+        }
+        let pending = self.pending()?.ok_or(TransactionError::RecoveryRequired)?;
+        if !self.matches_pending(&pending) {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        let archive = self.archive(&pending.id, false)?;
+        Ok(archive
+            .manifest
+            .entries
+            .iter()
+            .all(|entry| entry.target == TargetFile::AntigravityState))
+    }
+
+    /// The identity that a pending Antigravity record bound, if one is pending.
+    pub(crate) fn pending_antigravity_identity(
+        &self,
+    ) -> Result<Option<(u64, u64)>, TransactionError> {
+        let Some(pending) = self.pending()? else {
+            return Ok(None);
+        };
+        if pending.agent != Some(TransactionAgent::Antigravity) {
+            return Ok(None);
+        }
+        Ok(Some(
+            pending.identity.ok_or(TransactionError::RecoveryRequired)?,
+        ))
+    }
+
     pub(crate) fn has_antigravity_pending(&self) -> Result<bool, TransactionError> {
-        Ok(self
-            .pending()?
-            .is_some_and(|pending| pending.agent == Some(TransactionAgent::Antigravity)))
+        Ok(self.pending_antigravity_identity()?.is_some())
     }
 
     /// Rechecks every bound root and returns the bound config folder.
     fn antigravity_root(&self) -> Result<Dir, TransactionError> {
         let scope = self.antigravity.as_ref().ok_or(TransactionError::Invalid)?;
-        scope.roots.recheck()?;
-        let root = safe_fs::open_root(&scope.roots.paths[1]).map_err(unavailable)?;
+        let roots = scope.roots.as_ref().ok_or(TransactionError::Invalid)?;
+        roots.recheck()?;
+        let root = safe_fs::open_root(&roots.paths[1]).map_err(unavailable)?;
         if folder_identity(&root).map_err(unavailable)? != scope.identity {
             return Err(TransactionError::Conflict);
         }
@@ -125,15 +189,17 @@ impl FileTransactions {
     }
 
     /// Removing the live config has no handle-bound primitive, so a change that would
-    /// remove it is refused before any backup record exists.
+    /// remove it is refused before any backup record exists. Plaintext targets may go.
     pub(super) fn check_antigravity_changes(
         &self,
         changes: &[FileChange],
     ) -> Result<(), TransactionError> {
         if self.antigravity.is_some()
-            && changes
-                .iter()
-                .any(|change| change.replacement.is_none() && change.expected.is_some())
+            && changes.iter().any(|change| {
+                change.target == TargetFile::AntigravityMcpConfig
+                    && change.replacement.is_none()
+                    && change.expected.is_some()
+            })
         {
             return Err(TransactionError::Conflict);
         }
@@ -223,14 +289,156 @@ impl FileTransactions {
         result
     }
 
-    /// Explicit lost-key acknowledgement. Never opens or decrypts the live config and
-    /// keeps the shared key marker. The pending pointer is cleared last.
+    pub(crate) fn antigravity_skill_identities(
+        &self,
+    ) -> Result<BTreeMap<String, (u64, u64)>, TransactionError> {
+        let Some(scope) = &self.antigravity else {
+            return Ok(BTreeMap::new());
+        };
+        scope
+            .skills
+            .lock()
+            .map_err(|_| TransactionError::Unavailable)?
+            .iter()
+            .map(|(name, dir)| Ok((name.clone(), folder_identity(dir).map_err(unavailable)?)))
+            .collect()
+    }
+
+    pub(crate) fn bind_antigravity_skills(
+        &self,
+        bindings: &BTreeMap<String, (u64, u64)>,
+    ) -> Result<(), TransactionError> {
+        if bindings.is_empty() {
+            Ok(())
+        } else {
+            Err(TransactionError::Conflict)
+        }
+    }
+
+    pub(crate) fn apply_antigravity_named(
+        &self,
+        id: String,
+        changes: Vec<FileChange>,
+        new_skills: &BTreeSet<String>,
+        finalize: impl FnOnce(
+            &BTreeMap<String, (u64, u64)>,
+            &mut Vec<FileChange>,
+        ) -> Result<(), TransactionError>,
+    ) -> Result<TransactionRecord, TransactionError> {
+        self.apply_antigravity_named_with(id, changes, new_skills, finalize, |_| Ok(()))
+    }
+
+    pub(crate) fn apply_antigravity_named_with(
+        &self,
+        id: String,
+        mut changes: Vec<FileChange>,
+        new_skills: &BTreeSet<String>,
+        finalize: impl FnOnce(
+            &BTreeMap<String, (u64, u64)>,
+            &mut Vec<FileChange>,
+        ) -> Result<(), TransactionError>,
+        before_write: impl FnMut(usize) -> Result<(), TransactionError>,
+    ) -> Result<TransactionRecord, TransactionError> {
+        let _lock = self.lock()?;
+        if self.has_pending()? {
+            return Err(TransactionError::RecoveryRequired);
+        }
+        validate_changes(&changes)?;
+        self.check_scope(&changes)?;
+        for change in &changes {
+            self.check_target(&change.target, &change.expected)?;
+        }
+        let retained = self.antigravity_skill_identities()?;
+        let names: BTreeSet<_> = retained.keys().chain(new_skills.iter()).collect();
+        if names.len() > 512 {
+            return Err(TransactionError::Limit);
+        }
+        for name in new_skills {
+            validate_name(name).map_err(|_| TransactionError::Invalid)?;
+        }
+        if !new_skills.is_empty() {
+            return Err(TransactionError::Invalid);
+        }
+        finalize(&self.antigravity_skill_identities()?, &mut changes)?;
+        self.apply_locked(id, changes, false, before_write)
+    }
+
+    /// Where a plaintext target of this scope lives.
+    pub(super) fn antigravity_location(
+        &self,
+        target: &TargetFile,
+    ) -> Result<Option<(Dir, PathBuf)>, TransactionError> {
+        if self.detached_antigravity() {
+            return if *target == TargetFile::AntigravityState {
+                Ok(Some((
+                    self.seiri.try_clone().map_err(unavailable)?,
+                    target.path()?,
+                )))
+            } else {
+                Err(TransactionError::Invalid)
+            };
+        }
+        match target {
+            TargetFile::AntigravityState => Ok(Some((
+                self.seiri.try_clone().map_err(unavailable)?,
+                target.path()?,
+            ))),
+            TargetFile::AntigravityInstructions => {
+                Ok(Some((self.antigravity_root()?, target.path()?)))
+            }
+            TargetFile::AntigravitySkill { name, components } => {
+                let root = self.antigravity_root()?;
+                let scope = self.antigravity.as_ref().ok_or(TransactionError::Invalid)?;
+                let held = scope
+                    .skills
+                    .lock()
+                    .map_err(|_| TransactionError::Unavailable)?;
+                if let Some(bound) = held.get(name) {
+                    let skills = child(&root, "skills", false)?;
+                    let named = child(&skills, name, false)?;
+                    if folder_identity(&named).map_err(unavailable)?
+                        != folder_identity(bound).map_err(unavailable)?
+                    {
+                        return Err(TransactionError::Conflict);
+                    }
+                    Ok(Some((
+                        bound.try_clone().map_err(unavailable)?,
+                        components.iter().collect(),
+                    )))
+                } else {
+                    Ok(Some((root, target.path()?)))
+                }
+            }
+            _ => Err(TransactionError::Invalid),
+        }
+    }
+
+    /// An existing same-name entry is foreign unless the active state owns it.
+    /// Empty folders are not evidence of ownership and are never silently adopted.
+    pub(crate) fn antigravity_skill_exists(&self, name: &str) -> Result<bool, TransactionError> {
+        validate_name(name).map_err(|_| TransactionError::Invalid)?;
+        let root = self.antigravity_root()?;
+        let skills = match root.symlink_metadata("skills") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(unavailable(error)),
+            Ok(_) => child(&root, "skills", false).map_err(|_| TransactionError::Invalid)?,
+        };
+        match skills.symlink_metadata(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(unavailable(error)),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    /// Explicit lost-key acknowledgement. Rolls back the plaintext targets of a
+    /// pending record, never opens or decrypts the live config and keeps the shared
+    /// key marker. The pending pointer is cleared last.
     pub fn release_antigravity_pending(&self, acknowledge: bool) -> Result<(), TransactionError> {
-        if !acknowledge || self.antigravity.is_none() {
+        if !acknowledge || self.antigravity.is_none() || self.detached_antigravity() {
             return Err(TransactionError::Invalid);
         }
         let _lock = self.lock()?;
-        self.refuse_antigravity_state()?;
+        self.check_antigravity_state()?;
         let Some(pending) = self.pending()? else {
             return Ok(());
         };
@@ -241,11 +449,19 @@ impl FileTransactions {
         if !self.backup_key_unreadable()? {
             return Err(TransactionError::Conflict);
         }
-        if marker(&archive.record, "completed")? && marker(&archive.record, "rolled-back")? {
+        let completed = marker(&archive.record, "completed")?;
+        if completed && marker(&archive.record, "rolled-back")? {
             return Err(TransactionError::RecoveryRequired);
         }
         self.clean_antigravity_temporary(&pending.id)?;
         if !marker(&archive.record, RELEASED)? {
+            if !completed {
+                let (_, changes) = self
+                    .load_with(&pending.id, true)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+                self.rollback(&changes)
+                    .map_err(|_| TransactionError::RecoveryRequired)?;
+            }
             publish(&archive.record, RELEASED, b"1")?;
         }
         self.clear_pending()

@@ -100,6 +100,14 @@ export const allowedReaders = new Map([
     { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
   ],
   [
+    "crates/core/src/activation_apply/antigravity_profile.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
+    "crates/core/src/activation_apply/antigravity_undo.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
     "crates/core/src/activation_apply/codex_undo.rs",
     { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
   ],

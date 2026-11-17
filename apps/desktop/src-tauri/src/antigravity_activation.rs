@@ -35,6 +35,18 @@ fn roots(app: &tauri::AppHandle) -> Result<AntigravityRoots, String> {
     Ok(roots)
 }
 #[tauri::command]
+pub async fn status_antigravity_activation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ProfileState>,
+) -> Result<activation_apply::AntigravityStatus, String> {
+    let roots = roots(&app)?;
+    run(&state, move |_| {
+        activation_apply::antigravity_status_with_vault(roots, Arc::new(NativeSecretStore))
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+#[tauri::command]
 pub async fn preview_antigravity_activation(
     app: tauri::AppHandle,
     state: tauri::State<'_, ProfileState>,

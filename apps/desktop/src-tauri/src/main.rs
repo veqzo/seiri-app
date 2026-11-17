@@ -67,6 +67,7 @@ fn main() {
             activation::recover_profile_activation,
             activation::release_mcp_ownership,
             antigravity_activation::preview_antigravity_activation,
+            antigravity_activation::status_antigravity_activation,
             antigravity_activation::apply_antigravity_activation,
             antigravity_activation::undo_antigravity_activation,
             antigravity_activation::recover_antigravity_activation,

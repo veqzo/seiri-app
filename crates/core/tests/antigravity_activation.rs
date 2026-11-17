@@ -1,7 +1,8 @@
 //! Antigravity profile fixtures; no real agent configuration or keyring access.
 use seiri_core::{
     activation_apply::{
-        prepare_antigravity_with_vault, undo_antigravity_with_vault, ActivationError, SkillMode,
+        antigravity_status_with_vault, prepare_antigravity_with_vault, undo_antigravity_with_vault,
+        ActivationError, SkillMode,
     },
     backup_crypto::{BackupKeyError, BackupKeys},
     file_transactions::AntigravityRoots,
@@ -663,7 +664,7 @@ fn cached_antigravity_plans_are_single_use_and_invalidated() {
 }
 
 #[test]
-fn another_skill_free_profile_can_undo_an_active_profile() {
+fn status_allows_undo_when_the_active_profile_now_contains_skills() {
     let f = Fixture::new();
     f.profile("a", "instructions='one'");
     f.file("seiri/library/instructions/one.md", "managed");
@@ -671,9 +672,10 @@ fn another_skill_free_profile_can_undo_an_active_profile() {
     let id = f.apply("a");
     f.profile("a", "skills=['sample']");
     assert!(draft(&f, "a").plan.is_none());
-    f.profile("rescue", "");
-    let rescue = draft(&f, "rescue");
-    assert_eq!(rescue.view.undo_transaction.as_deref(), Some(id.as_str()));
+    let status = antigravity_status_with_vault(f.roots(), f.vault.clone()).unwrap();
+    assert_eq!(status.undo_transaction.as_deref(), Some(id.as_str()));
+    assert!(!status.recovery_required);
+    assert_eq!(f.vault.reads.load(Ordering::Relaxed), 0);
     undo_antigravity_with_vault(f.roots(), &id, true, f.vault.clone()).unwrap();
     assert_eq!(
         fs::read(f.root.join("antigravity/AGENTS.md")).unwrap(),
@@ -691,4 +693,18 @@ fn activation_preview_serializes_no_absolute_root() {
     let bytes = serde_json::to_string(&preview).unwrap();
     assert!(!bytes.contains(&f.root.to_string_lossy().replace('\\', "\\\\")));
     assert!(!bytes.contains("antigravityHome"));
+}
+
+#[test]
+fn status_offers_mcp_release_only_when_the_backup_key_is_unreadable() {
+    let f = Fixture::new();
+    import(&f);
+    f.profile("a", "mcp=['alpha']");
+    f.file("antigravity/mcp_config.json", "{}\n");
+    f.apply("a");
+    let status = antigravity_status_with_vault(f.roots(), f.vault.clone()).unwrap();
+    assert!(!status.mcp_release);
+    *f.vault.key.lock().unwrap() = None;
+    let status = antigravity_status_with_vault(f.roots(), f.vault.clone()).unwrap();
+    assert!(status.mcp_release);
 }

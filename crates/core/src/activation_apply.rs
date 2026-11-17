@@ -26,7 +26,10 @@ mod antigravity_profile;
 mod antigravity_state;
 pub(crate) use antigravity_state::validate as validate_antigravity_state;
 mod antigravity_undo;
-pub use antigravity_profile::{prepare_antigravity_with_vault, AntigravityDraft, AntigravityPlan};
+pub use antigravity_profile::{
+    antigravity_status_with_vault, prepare_antigravity_with_vault, AntigravityDraft,
+    AntigravityPlan, AntigravityStatus,
+};
 pub use antigravity_state::recover_antigravity_with_vault;
 pub use antigravity_undo::undo_antigravity_with_vault;
 mod codex_mcp;

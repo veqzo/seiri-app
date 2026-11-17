@@ -22,6 +22,62 @@ pub struct AntigravityDraft {
     pub plan: Option<AntigravityPlan>,
 }
 
+/// Recovery information is independent of the profile currently being previewed.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityStatus {
+    pub undo_transaction: Option<String>,
+    pub recovery_required: bool,
+    pub other_recovery_required: bool,
+    pub mcp_release: bool,
+}
+
+pub fn antigravity_status_with_vault(
+    roots: AntigravityRoots,
+    vault: Arc<dyn Vault>,
+) -> Result<AntigravityStatus, ActivationError> {
+    let store = FileTransactions::open_antigravity_with_keys(roots, vault)?;
+    let recovery_required = store.has_pending()?;
+    if recovery_required {
+        let matching_scope = store.pending_antigravity_identity()? == store.scope_identity()
+            && store.has_antigravity_pending()?;
+        return Ok(AntigravityStatus {
+            undo_transaction: None,
+            recovery_required: matching_scope,
+            other_recovery_required: !matching_scope,
+            mcp_release: matching_scope && store.pending_key_missing().unwrap_or(false),
+        });
+    }
+    let bytes = store.read(&TargetFile::AntigravityState)?;
+    let state = antigravity_state::parse(bytes.as_deref())?;
+    if let Some(state) = state {
+        if Some(state.antigravity_identity) != store.scope_identity()
+            || store
+                .committed_archive(&state.transaction)?
+                .antigravity_state_after()?
+                .as_ref()
+                != bytes.as_ref()
+        {
+            return Err(ActivationError::Conflict);
+        }
+        store.bind_antigravity_skills(&state.skills)?;
+        Ok(AntigravityStatus {
+            undo_transaction: (!state.directory_only)
+                .then(|| state.undo_transaction.unwrap_or(state.transaction)),
+            recovery_required: false,
+            other_recovery_required: false,
+            mcp_release: state.mcp.is_some() && store.backup_key_unreadable()?,
+        })
+    } else {
+        Ok(AntigravityStatus {
+            undo_transaction: None,
+            recovery_required: false,
+            other_recovery_required: false,
+            mcp_release: false,
+        })
+    }
+}
+
 pub struct AntigravityPlan {
     transactions: FileTransactions,
     seiri: PathBuf,

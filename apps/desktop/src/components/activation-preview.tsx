@@ -65,6 +65,7 @@ function settingChange(row: SettingRow) {
   }
 }
 type Operation = "apply" | "undo" | "recover" | "release" | "releaseDrift";
+interface AntigravityStatus { undoTransaction: string | null; recoveryRequired: boolean; otherRecoveryRequired: boolean; mcpRelease: boolean }
 const operationLabels = { apply: "Activate file profile", undo: "Undo activation", recover: "Recover activation", release: "Release MCP ownership", releaseDrift: "Release changed Codex MCP ownership" };
 const commands = { apply: "apply_profile_activation", undo: "undo_profile_activation", recover: "recover_profile_activation", release: "release_mcp_ownership", releaseDrift: "release_codex_mcp_ownership" } satisfies Record<Operation, string>;
 const codexCommands = { apply: "apply_codex_activation", undo: "undo_codex_activation", recover: "recover_codex_activation", release: "release_mcp_ownership", releaseDrift: "release_codex_mcp_ownership" } satisfies Record<Operation, string>;
@@ -111,6 +112,8 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
   const [actionFeedback, setActionFeedback] = useState("");
   const [actionError, setActionError] = useState("");
   const [releasing, setReleasing] = useState(false);
+  const [recoveryStatus, setRecoveryStatus] = useState<AntigravityStatus | null>(null);
+  const [checkingRecovery, setCheckingRecovery] = useState(false);
   const actionButton = useRef<HTMLButtonElement | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const previous = useRef<Preview | null>(null);
@@ -161,7 +164,21 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
     setFeedback("");
     setError("");
     setActionError("");
+    setRecoveryStatus(null);
     setRequest((value) => value + 1);
+  }
+
+  async function checkRecovery() {
+    setCheckingRecovery(true);
+    setActionError("");
+    try {
+      setRecoveryStatus(await invoke<AntigravityStatus>("status_antigravity_activation"));
+    } catch (error: unknown) {
+      setRecoveryStatus(null);
+      setActionError(storageError(error));
+    } finally {
+      setCheckingRecovery(false);
+    }
   }
 
   function confirm(action: Operation, button: HTMLButtonElement) {
@@ -174,7 +191,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
   async function execute() {
     if (!confirmation || !acknowledged || operation || loading || error) return;
     const action = confirmation;
-    const activation = result?.activation;
+    const activation = result?.activation && { ...result.activation, ...recoveryStatus };
     if (!activation) return;
     setOperation(action);
     setActionError("");
@@ -202,10 +219,10 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
     }
   }
 
-  const activation = result?.activation;
+  const activation = result?.activation && { ...result.activation, ...recoveryStatus };
   const rows = result?.rows ?? [];
   const canApply = !!activation?.token && activation.blockers.length === 0 && !activation.recoveryRequired;
-  const busy = loading || !!operation;
+  const busy = loading || !!operation || checkingRecovery;
 
   return (
     <div className="profile-detail activation-preview" onKeyDown={(event) => {
@@ -243,10 +260,10 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
         {activation ? <section className="activation-plan" aria-label="File activation">
           <h3>{agentName} files</h3>
           {antigravity && <p className="profile-notice">Antigravity activation is unavailable for profiles that contain skills. Remove skills from this profile to activate it.</p>}
-          {antigravity && activation.blockers.some((blocker) => blocker.includes("without skills")) && <p className="profile-notice">To recover or undo an earlier activation, open or create an Antigravity profile without skills and preview it.</p>}
+          {antigravity && activation.blockers.some((blocker) => blocker.includes("without skills")) && <div className="profile-notice"><p>Check the existing Antigravity activation for recovery or undo. This does not activate this profile.</p><Button variant="outline" disabled={busy || !!error} onClick={() => { void checkRecovery(); }}>{checkingRecovery ? "Checking…" : "Check recovery status"}</Button>{recoveryStatus?.otherRecoveryRequired && <p>A different agent, project, or Antigravity root has a pending transaction. Open its recovery view to resolve it.</p>}{recoveryStatus && !recoveryStatus.otherRecoveryRequired && !recoveryStatus.undoTransaction && !recoveryStatus.recoveryRequired && !recoveryStatus.mcpRelease && <p>No recovery or undo is available.</p>}</div>}
           {antigravity && <p className="profile-notice">Antigravity config: <span className="activation-target">~/.gemini/config</span></p>}
           {codex && result.codexHome && <p className="profile-notice">Codex home: <span className="activation-target">{result.codexHome}</span>{result.codexHomeSource ? ` (${result.codexHomeSource === "environment" ? "CODEX_HOME environment variable" : result.codexHomeSource === "default" ? "default location" : result.codexHomeSource})` : ""}</p>}
-          <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new {agentName} sessions.</p>
+          {!(antigravity && activation.blockers.some((blocker) => blocker.includes("without skills"))) && <p className="profile-notice">Active file profile: <span className="activation-profile">{activation.activeProfile ?? "None"}</span>. File copies, settings keys and MCP servers configure new {agentName} sessions.</p>}
           {activation.blockers.length > 0 && <ul className="activation-blockers">{activation.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}</ul>}
           {(activation.shadowing?.length ?? 0) > 0 && <>
             <h4>Shadowing</h4>
@@ -300,7 +317,7 @@ export function ActivationPreview({ name, project, agent, onClose }: { name: str
             <p id="activation-confirm-description" className="profile-notice">{confirmation === "apply"
               ? `Apply the reviewed file changes for “${name}”? A backup will preserve the current files and active profile.`
               : confirmation === "undo"
-                ? "Restore the files and active profile from before the last activation? Undo creates its own backup."
+                ? antigravity ? "Undo the last Antigravity activation for this setup? This restores the files and active profile from before that activation. Undo creates its own backup." : "Restore the files and active profile from before the last activation? Undo creates its own backup."
                 : confirmation === "releaseDrift"
                   ? "Release ownership of the changed Codex MCP block? Its current contents remain unchanged."
                   : confirmation === "release"

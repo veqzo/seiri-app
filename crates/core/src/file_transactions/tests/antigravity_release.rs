@@ -400,9 +400,10 @@ fn antigravity_skill_targets_and_new_directories_are_rejected() {
 }
 
 #[test]
-fn skill_free_profile_exposes_pending_recovery() {
+fn blocked_profile_can_check_and_recover_a_pending_transaction() {
     use crate::activation_apply::{
-        prepare_antigravity_with_vault, recover_antigravity_with_vault, SkillMode,
+        antigravity_status_with_vault, prepare_antigravity_with_vault,
+        recover_antigravity_with_vault, SkillMode,
     };
     use crate::profile_store::ProfileStore;
     let (f, vault, store, _) = pending_with(Some(b"before"), Some(b"after"));
@@ -410,10 +411,6 @@ fn skill_free_profile_exposes_pending_recovery() {
     f.file(
         "seiri/profiles/blocked.toml",
         b"name='blocked'\nscope='global'\ntargets=['antigravity']\nskills=['sample']\n",
-    );
-    f.file(
-        "seiri/profiles/rescue.toml",
-        b"name='rescue'\nscope='global'\ntargets=['antigravity']\n",
     );
     let profiles = ProfileStore::new(f.0.join("seiri"));
     let blocked = prepare_antigravity_with_vault(
@@ -424,15 +421,50 @@ fn skill_free_profile_exposes_pending_recovery() {
         vault.clone(),
     );
     assert!(blocked.plan.is_none());
-    let rescue = prepare_antigravity_with_vault(
-        &profiles,
-        roots(&f),
-        "rescue",
-        SkillMode::Copy,
-        vault.clone(),
-    );
-    assert!(rescue.view.recovery_required);
+    let status = antigravity_status_with_vault(roots(&f), vault.clone()).unwrap();
+    assert!(status.recovery_required);
+    assert!(status.undo_transaction.is_none());
+    assert!(f.0.join(POINTER).exists());
+    assert!(recover_antigravity_with_vault(roots(&f), false, vault.clone()).is_err());
+    assert!(f.0.join(POINTER).exists());
     recover_antigravity_with_vault(roots(&f), true, vault).unwrap();
     assert!(!f.0.join(POINTER).exists());
     assert_eq!(f.bytes(LIVE), b"before");
+}
+
+#[test]
+fn status_does_not_offer_antigravity_recovery_for_other_scopes() {
+    use crate::activation_apply::antigravity_status_with_vault;
+    let (f, vault, store, _) = pending_with(Some(b"before"), Some(b"after"));
+    drop(store);
+    let path = f.0.join(POINTER);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (agent, project) in [
+        (Some("codex"), None),
+        (None, None),
+        (None, Some("0123456789abcdef0123456789abcdef")),
+    ] {
+        let mut pointer = original.clone();
+        let object = pointer.as_object_mut().unwrap();
+        if let Some(agent) = agent {
+            object.insert("agent".into(), agent.into());
+        } else {
+            object.remove("agent");
+        }
+        if let Some(project) = project {
+            object.insert("project".into(), project.into());
+        } else {
+            object.remove("project");
+            if agent.is_none() {
+                object.remove("identity");
+            }
+        }
+        fs::write(&path, serde_json::to_vec(&pointer).unwrap()).unwrap();
+        let status = antigravity_status_with_vault(roots(&f), vault.clone()).unwrap();
+        assert!(status.other_recovery_required);
+        assert!(
+            !status.recovery_required && !status.mcp_release && status.undo_transaction.is_none()
+        );
+        assert!(path.exists());
+    }
 }

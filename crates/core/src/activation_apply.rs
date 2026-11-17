@@ -114,7 +114,7 @@ impl std::fmt::Display for ActivationError {
             Self::ProjectMcpMember => "Claude Code has no entry for this project in ~/.claude.json. Open the project once in Claude Code, then refresh the preview.",
             Self::ProjectMcpAmbiguous => "More than one project entry in ~/.claude.json matches this project folder. Remove the duplicates in Claude Code, then refresh the preview.",
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
-            Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without skills, tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
+            Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
             Self::AntigravityMcpFile => "Antigravity mcp_config.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
         })
     }

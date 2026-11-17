@@ -376,27 +376,149 @@ fn profile_plaintext_recovery_and_lost_key_release_skip_the_live_config() {
     }
 }
 
+fn skill_change(name: &str, bytes: &[u8]) -> FileChange {
+    FileChange {
+        target: TargetFile::AntigravitySkill {
+            name: name.into(),
+            components: vec!["SKILL.md".into()],
+        },
+        expected: None,
+        replacement: Some(bytes.to_vec()),
+    }
+}
+
 #[test]
-fn antigravity_skill_targets_and_new_directories_are_rejected() {
+fn antigravity_skill_is_published_bound_and_recorded() {
+    let f = fixture();
+    let vault = Arc::new(KeyVault::default());
+    let store = store(&f, &vault);
+    let mut recorded = None;
+    store
+        .apply_antigravity_named(
+            unique_id(),
+            vec![skill_change("sample", b"skill")],
+            &BTreeSet::from(["sample".into()]),
+            |bindings, _| {
+                recorded = Some(bindings.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(f.bytes("antigravity/skills/sample/SKILL.md"), b"skill");
+    let recorded = recorded.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded, store.antigravity_skill_identities().unwrap());
+    let reopened = super::antigravity::store(&f, &vault);
+    reopened.bind_antigravity_skills(&recorded).unwrap();
+    let mut wrong = recorded.clone();
+    wrong.get_mut("sample").unwrap().1 += 1;
+    assert_eq!(
+        super::antigravity::store(&f, &vault)
+            .bind_antigravity_skills(&wrong)
+            .err(),
+        Some(TransactionError::Conflict)
+    );
+    assert!(!f.0.join(POINTER).exists());
+}
+
+#[test]
+fn antigravity_skill_name_that_exists_is_never_adopted() {
+    for populated in [true, false] {
+        let f = fixture();
+        let vault = Arc::new(KeyVault::default());
+        let store = store(&f, &vault);
+        fs::create_dir_all(f.0.join("antigravity/skills/sample")).unwrap();
+        if populated {
+            f.file("antigravity/skills/sample/SKILL.md", b"foreign");
+        }
+        let result = store.apply_antigravity_named(
+            unique_id(),
+            vec![skill_change("sample", b"skill")],
+            &BTreeSet::from(["sample".into()]),
+            |_, _| panic!("must not finalize"),
+        );
+        assert_eq!(result.err(), Some(TransactionError::Conflict));
+        assert!(!f.0.join("antigravity/skills/sample/SKILL.md").exists() || populated);
+        assert!(!f.0.join(POINTER).exists());
+        assert!(fs::read_dir(f.0.join("antigravity/skills"))
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".seiri-antigravity-")));
+    }
+}
+
+#[test]
+fn antigravity_skill_limit_is_enforced_before_any_write() {
+    let f = fixture();
+    let vault = Arc::new(KeyVault::default());
+    let store = store(&f, &vault);
+    let names: BTreeSet<String> = (0..513).map(|index| format!("skill-{index}")).collect();
+    let result = store.apply_antigravity_named(
+        unique_id(),
+        vec![skill_change("skill-0", b"skill")],
+        &names,
+        |_, _| panic!("must not finalize"),
+    );
+    assert_eq!(result.err(), Some(TransactionError::Limit));
+    assert!(!f.0.join("antigravity/skills").exists());
+    assert!(!f.0.join(POINTER).exists());
+}
+
+#[test]
+fn antigravity_skill_failure_before_the_record_removes_the_new_directory() {
     let f = fixture();
     let vault = Arc::new(KeyVault::default());
     let store = store(&f, &vault);
     let result = store.apply_antigravity_named(
         unique_id(),
-        vec![FileChange {
-            target: TargetFile::AntigravitySkill {
-                name: "sample".into(),
-                components: vec!["SKILL.md".into()],
-            },
-            expected: None,
-            replacement: Some(b"skill".to_vec()),
-        }],
+        vec![skill_change("sample", b"skill")],
         &BTreeSet::from(["sample".into()]),
-        |_, _| panic!("must not finalize"),
+        |_, _| Err(TransactionError::Invalid),
     );
-    assert!(result.is_err());
-    assert!(!f.0.join("antigravity/skills").exists());
+    assert_eq!(result.err(), Some(TransactionError::Invalid));
+    assert!(!f.0.join("antigravity/skills/sample").exists());
+    assert!(store.antigravity_skill_identities().unwrap().is_empty());
     assert!(!f.0.join(POINTER).exists());
+}
+
+#[test]
+fn recovery_of_an_interrupted_skill_creation_leaves_no_half_skill() {
+    let f = fixture();
+    let vault = Arc::new(KeyVault::default());
+    let store = store(&f, &vault);
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = store.apply_antigravity_named_with(
+            unique_id(),
+            vec![skill_change("sample", b"skill")],
+            &BTreeSet::from(["sample".into()]),
+            |_, _| Ok(()),
+            |_| panic!("crash"),
+        );
+    }))
+    .is_err());
+    let pending = store.pending().unwrap().unwrap();
+    // A crash right after the rename can also leave the reserved name behind.
+    let temp = f.0.join(format!(
+        "antigravity/skills/.seiri-antigravity-{}.tmp",
+        pending.id
+    ));
+    fs::create_dir(&temp).unwrap();
+    drop(store);
+    let reopened = super::antigravity::store(&f, &vault);
+    assert!(matches!(
+        reopened.recover().unwrap(),
+        Recovery::RolledBack(_)
+    ));
+    assert!(!temp.exists());
+    assert!(!f.0.join("antigravity/skills/sample/SKILL.md").exists());
+    assert!(!f.0.join(POINTER).exists());
+    assert!(matches!(
+        reopened.recover().unwrap(),
+        Recovery::NothingPending
+    ));
 }
 
 #[test]

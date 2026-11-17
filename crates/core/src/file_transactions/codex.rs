@@ -317,7 +317,9 @@ impl FileTransactions {
 
     pub(super) fn admit_target(&self, target: &TargetFile) -> Result<(), TransactionError> {
         // The Antigravity targets belong to exactly their own scope.
-        if matches!(target, TargetFile::AntigravitySkill { .. }) {
+        if matches!(target, TargetFile::AntigravitySkill { .. })
+            && (self.antigravity.is_none() || self.detached_antigravity())
+        {
             return Err(TransactionError::Invalid);
         }
         if self.antigravity.is_some() || is_antigravity_target(target) {

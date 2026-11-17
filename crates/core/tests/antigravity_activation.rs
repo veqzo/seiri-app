@@ -601,19 +601,15 @@ fn legacy_recovery_refuses_antigravity_state_even_without_pending() {
 }
 
 #[test]
-fn skills_block_before_secrets_and_any_mutation() {
+fn skill_preview_mutates_nothing() {
     let f = Fixture::new();
-    f.profile("blocked", "skills=['sample']\nmcp=['alpha']");
+    import(&f);
+    f.profile("skilled", "skills=['sample']\nmcp=['alpha']");
     f.file("seiri/library/skills/sample/SKILL.md", "managed");
     f.file("antigravity/mcp_config.json", "{ }\n");
     let before = fs::read(f.root.join("antigravity/mcp_config.json")).unwrap();
-    let draft = draft(&f, "blocked");
-    assert!(draft.plan.is_none());
-    assert!(draft
-        .view
-        .blockers
-        .contains(&ActivationError::AntigravityUnsupported.to_string()));
-    assert_eq!(f.vault.reads.load(Ordering::Relaxed), 0);
+    let draft = draft(&f, "skilled");
+    assert!(draft.plan.is_some(), "{:?}", draft.view.blockers);
     assert_eq!(
         fs::read(f.root.join("antigravity/mcp_config.json")).unwrap(),
         before

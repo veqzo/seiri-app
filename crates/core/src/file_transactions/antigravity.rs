@@ -5,6 +5,7 @@ use super::*;
 use std::sync::Mutex;
 
 const CONFIG: &str = "mcp_config.json";
+const SKILLS: &str = "skills";
 
 pub(super) struct AntigravityScope {
     /// `None` for the detached state scope, which never opens the config home.
@@ -222,6 +223,25 @@ impl FileTransactions {
     pub(super) fn clean_antigravity_temporary(&self, id: &str) -> Result<(), TransactionError> {
         let root = self.antigravity_root()?;
         let temporary = temporary_name(id)?;
+        // A crashed skill creation leaves the same reserved name as an empty directory
+        // in the skills parent. Only an empty, non-link directory of that exact name goes.
+        if root
+            .symlink_metadata(SKILLS)
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            let skills = child(&root, SKILLS, false)?;
+            match skills.symlink_metadata(&temporary) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(unavailable(error)),
+                Ok(metadata) => {
+                    if !metadata.is_dir() || metadata.is_symlink() {
+                        return Err(TransactionError::Invalid);
+                    }
+                    drop(self.antigravity_root()?);
+                    skills.remove_dir(&temporary).map_err(unavailable)?;
+                }
+            }
+        }
         match root.symlink_metadata(&temporary) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(unavailable(error)),
@@ -304,14 +324,105 @@ impl FileTransactions {
             .collect()
     }
 
+    /// Re-opens every recorded skill directory without following a link and keeps the
+    /// handle only when its folder identity equals the recorded one. Any other state is
+    /// a conflict that writes nothing.
     pub(crate) fn bind_antigravity_skills(
         &self,
         bindings: &BTreeMap<String, (u64, u64)>,
     ) -> Result<(), TransactionError> {
         if bindings.is_empty() {
+            return Ok(());
+        }
+        let root = self.antigravity_root()?;
+        let scope = self.antigravity.as_ref().ok_or(TransactionError::Invalid)?;
+        let skills = child(&root, SKILLS, false).map_err(|_| TransactionError::Conflict)?;
+        let mut held = scope
+            .skills
+            .lock()
+            .map_err(|_| TransactionError::Unavailable)?;
+        for (name, identity) in bindings {
+            validate_name(name).map_err(|_| TransactionError::Invalid)?;
+            let dir = child(&skills, name, false).map_err(|_| TransactionError::Conflict)?;
+            if folder_identity(&dir).map_err(unavailable)? != *identity {
+                return Err(TransactionError::Conflict);
+            }
+            held.insert(name.clone(), dir);
+        }
+        Ok(())
+    }
+
+    /// Stages an empty directory in the reserved temporary entry of the bound skills
+    /// parent and publishes it by the handle-relative rename. The name must not exist.
+    /// The journal then fills the bound directory, so rollback stays file-exact.
+    fn publish_antigravity_skill(&self, id: &str, name: &str) -> Result<(), TransactionError> {
+        validate_name(name).map_err(|_| TransactionError::Invalid)?;
+        let root = self.antigravity_root()?;
+        let skills = child(&root, SKILLS, true)?;
+        let temporary = temporary_name(id)?;
+        skills.create_dir(&temporary).map_err(unavailable)?;
+        let result = (|| {
+            let staged = {
+                let dir = child(&skills, &temporary, false)?;
+                folder_identity(&dir).map_err(unavailable)?
+            };
+            if self.antigravity_skill_exists(name)? {
+                return Err(TransactionError::Conflict);
+            }
+            // Rechecks every bound root right before the rename.
+            drop(self.antigravity_root()?);
+            skills
+                .rename(&temporary, &skills, name)
+                .map_err(unavailable)?;
+            let published = child(&skills, name, false)?;
+            if folder_identity(&published).map_err(unavailable)? != staged {
+                return Err(TransactionError::Conflict);
+            }
+            let scope = self.antigravity.as_ref().ok_or(TransactionError::Invalid)?;
+            scope
+                .skills
+                .lock()
+                .map_err(|_| TransactionError::Unavailable)?
+                .insert(name.to_owned(), published);
             Ok(())
-        } else {
-            Err(TransactionError::Conflict)
+        })();
+        if result.is_err() {
+            // A failed cleanup leaves the reserved entry for recovery to handle.
+            let _ = skills.remove_dir(&temporary);
+        }
+        result
+    }
+
+    /// Removes directories that this call created, only while they are still empty and
+    /// still carry the bound identity. Used when no durable record exists.
+    fn discard_antigravity_skills(&self, created: &[String]) {
+        let Ok(root) = self.antigravity_root() else {
+            return;
+        };
+        let Ok(skills) = child(&root, SKILLS, false) else {
+            return;
+        };
+        let Some(scope) = self.antigravity.as_ref() else {
+            return;
+        };
+        for name in created {
+            let bound = scope
+                .skills
+                .lock()
+                .ok()
+                .and_then(|mut held| held.remove(name));
+            let Some(bound) = bound else {
+                continue;
+            };
+            let same = child(&skills, name, false)
+                .ok()
+                .zip(folder_identity(&bound).ok())
+                .is_some_and(|(live, bound)| folder_identity(&live).ok() == Some(bound));
+            drop(bound);
+            if same {
+                // Not empty or busy: the directory stays and blocks the next activation.
+                let _ = skills.remove_dir(name);
+            }
         }
     }
 
@@ -355,12 +466,26 @@ impl FileTransactions {
         }
         for name in new_skills {
             validate_name(name).map_err(|_| TransactionError::Invalid)?;
+            if retained.contains_key(name) {
+                return Err(TransactionError::Invalid);
+            }
         }
-        if !new_skills.is_empty() {
-            return Err(TransactionError::Invalid);
+        let mut created = Vec::new();
+        for name in new_skills {
+            if let Err(error) = self.publish_antigravity_skill(&id, name) {
+                self.discard_antigravity_skills(&created);
+                return Err(error);
+            }
+            created.push(name.clone());
         }
-        finalize(&self.antigravity_skill_identities()?, &mut changes)?;
-        self.apply_locked(id, changes, false, before_write)
+        let result = self
+            .antigravity_skill_identities()
+            .and_then(|bindings| finalize(&bindings, &mut changes))
+            .and_then(|()| self.apply_locked(id, changes, false, before_write));
+        if matches!(&result, Err(error) if *error != TransactionError::RecoveryRequired) {
+            self.discard_antigravity_skills(&created);
+        }
+        result
     }
 
     /// Where a plaintext target of this scope lives.

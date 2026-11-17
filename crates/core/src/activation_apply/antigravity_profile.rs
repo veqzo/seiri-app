@@ -106,9 +106,6 @@ pub fn prepare_antigravity_with_vault(
         let document = profiles
             .load(name)
             .map_err(|_| ActivationError::Unavailable)?;
-        if !document.summary().skills.is_empty() {
-            return Err(ActivationError::AntigravityUnsupported);
-        }
         let desired = desired_agent_files(&document, &seiri, Scope::Global, AgentId::Antigravity)?;
         let initial = FileTransactions::open_antigravity_with_keys(roots, vault.clone())?;
         if desired.values().any(|file| {

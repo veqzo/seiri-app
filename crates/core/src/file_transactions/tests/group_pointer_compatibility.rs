@@ -24,7 +24,8 @@ fn candidate_pointers_block_claude_apply_and_current_scope_recovery_and_release(
     }
     // None of these candidates is an approved future group format. Test both an
     // otherwise valid legacy pointer with an extra field and an unknown scope.
-    let candidates: [&[u8]; 4] = [
+    let candidates: [&[u8]; 5] = [
+        br#"{"id":"1-2-3","groupVersion":10}"#,
         br#"{"id":"1-2-3","group":true}"#,
         br#"{"id":"1-2-3","agent":"group"}"#,
         br#"{"id":"1-2-3","group":"#,

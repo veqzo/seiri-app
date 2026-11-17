@@ -1,4 +1,5 @@
 //! Synthetic roots; fault injection never touches installed agents or keyrings.
+mod process_abort;
 use super::*;
 use std::{
     fs,

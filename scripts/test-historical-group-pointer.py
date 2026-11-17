@@ -62,6 +62,8 @@ fn candidate_pointer_blocks_apply_and_recovery() {
     /* SCOPES_CONTROL */
     for pointer in [
         &br#"{"id":"1-2-3","groupVersion":10}"#[..],
+        &br#"{"id":"1-2-3","groupVersion":10,"state":"idle"}"#[..],
+        &br#"{"id":"1-2-3","groupVersion":10,"state":"completed"}"#[..],
         &br#"{"id":"1-2-3","group":true}"#[..],
         &br#"{"id":"1-2-3","agent":"group"}"#[..],
         &br#"{"id":"1-2-3","group":"#[..],

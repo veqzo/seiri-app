@@ -581,7 +581,23 @@ fn foreign_empty_skill_directory_blocks_without_provenance() {
     f.profile("a", "skills=['sample']");
     f.file("seiri/library/skills/sample/SKILL.md", "managed");
     fs::create_dir_all(f.root.join("antigravity/skills/sample")).unwrap();
-    assert!(draft(&f, "a").plan.is_none());
+    let preview = draft(&f, "a");
+    assert!(preview.plan.is_none());
+    assert_eq!(
+        preview.view.blockers,
+        vec![ActivationError::SkillFolderExists.to_string()]
+    );
+    assert_eq!(
+        fs::read(f.root.join("seiri/library/skills/sample/SKILL.md")).unwrap(),
+        b"managed"
+    );
+    assert_eq!(
+        fs::read_dir(f.root.join("antigravity/skills/sample"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!f.root.join("antigravity/AGENTS.md").exists());
     assert!(f.root.join("antigravity/skills/sample").is_dir());
     assert!(!f.root.join("antigravity/skills/sample/SKILL.md").exists());
 }

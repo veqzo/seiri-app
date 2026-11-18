@@ -194,7 +194,7 @@ fn foreign_directory_blocks_and_an_empty_folder_is_never_adopted() {
         assert!(draft
             .view
             .blockers
-            .contains(&ActivationError::Conflict.to_string()));
+            .contains(&ActivationError::SkillFolderExists.to_string()));
         assert_eq!(
             f.skill("sample/SKILL.md").as_deref(),
             contents.map(str::as_bytes)

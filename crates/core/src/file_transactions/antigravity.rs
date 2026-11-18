@@ -600,6 +600,25 @@ impl FileTransactions {
         }
     }
 
+    /// True only when the existing entry is a directory, without following links.
+    pub(crate) fn antigravity_skill_is_directory(
+        &self,
+        name: &str,
+    ) -> Result<bool, TransactionError> {
+        validate_name(name).map_err(|_| TransactionError::Invalid)?;
+        let root = self.antigravity_root()?;
+        let skills = match root.symlink_metadata("skills") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(unavailable(error)),
+            Ok(_) => child(&root, "skills", false).map_err(|_| TransactionError::Invalid)?,
+        };
+        match skills.symlink_metadata(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(unavailable(error)),
+            Ok(metadata) => Ok(metadata.is_dir()),
+        }
+    }
+
     /// Explicit lost-key acknowledgement. Rolls back the plaintext targets of a
     /// pending record, never opens or decrypts the live config and keeps the shared
     /// key marker. The pending pointer is cleared last.

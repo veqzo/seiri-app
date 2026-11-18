@@ -198,7 +198,11 @@ pub(super) fn prepare_antigravity_inner(
                         .contains_key(name)
                 {
                     if transactions.antigravity_skill_exists(name)? {
-                        return Err(ActivationError::Conflict);
+                        return Err(if transactions.antigravity_skill_is_directory(name)? {
+                            ActivationError::SkillFolderExists
+                        } else {
+                            ActivationError::Conflict
+                        });
                     }
                     new_skills.insert(name.clone());
                 }

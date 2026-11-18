@@ -174,6 +174,20 @@ impl FileTransactions {
         Ok(read_pointer(&self.seiri)?.map(|pointer| pointer.id))
     }
 
+    /// The completion markers of a group record, for a read-only status. A released or
+    /// rolled-back record is not undoable.
+    pub(crate) fn group_record_flags(
+        &self,
+        id: &str,
+    ) -> Result<GroupRecordFlags, TransactionError> {
+        let (gdir, _, _) = open_group(self, id)?;
+        Ok(GroupRecordFlags {
+            completed: marker(&gdir, "completed")?,
+            rolled_back: marker(&gdir, "rolled-back")?,
+            released: marker(&gdir, RELEASED)?,
+        })
+    }
+
     /// Marks a group record released, so no undo can restore MCP ownership that points
     /// to unreadable sides. Repeating it changes nothing.
     pub(crate) fn mark_group_released(&self, id: &str) -> Result<(), TransactionError> {
@@ -187,4 +201,12 @@ impl FileTransactions {
         }
         Ok(())
     }
+}
+
+/// Which markers a group record carries.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupRecordFlags {
+    pub completed: bool,
+    pub rolled_back: bool,
+    pub released: bool,
 }

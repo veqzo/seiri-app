@@ -232,7 +232,7 @@ test("import/search/filter/source preview/reimport are non-destructive and HTML 
   ).toContainText("6 already present");
 });
 
-test("target edits persist and unsupported activation is explicit", async ({ page }) => {
+test("target edits persist and a mixed-target profile can be previewed", async ({ page }) => {
   await desktop(page);
   await page.goto("/");
   await edit(page);
@@ -241,8 +241,8 @@ test("target edits persist and unsupported activation is explicit", async ({ pag
   await expect(claude).toBeChecked();
   await page.getByRole("checkbox", { name: "Codex" }).check();
   await page.getByRole("button", { name: "Save changes" }).click();
-  await expect(page.getByText("Activation is unavailable for these target agents.")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Preview activation" })).toBeDisabled();
+  await expect(page.getByText("Activation is unavailable for these target agents.")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Preview activation" })).toBeEnabled();
   await page.reload();
   await edit(page);
   await expect(page.getByRole("checkbox", { name: "Claude Code" })).toBeChecked();

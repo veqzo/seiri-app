@@ -37,6 +37,9 @@ pub fn antigravity_status_with_vault(
     vault: Arc<dyn Vault>,
 ) -> Result<AntigravityStatus, ActivationError> {
     let store = FileTransactions::open_antigravity_with_keys(roots, vault)?;
+    if store.pending_group()?.is_some() {
+        return Err(ActivationError::GroupPending);
+    }
     let recovery_required = store.has_pending()?;
     if recovery_required {
         let matching_scope = store.pending_antigravity_identity()? == store.scope_identity()
@@ -51,6 +54,9 @@ pub fn antigravity_status_with_vault(
     let bytes = store.read(&TargetFile::AntigravityState)?;
     let state = antigravity_state::parse(bytes.as_deref())?;
     if let Some(state) = state {
+        if store.is_group_record(&state.transaction) {
+            return Err(ActivationError::GroupState);
+        }
         if Some(state.antigravity_identity) != store.scope_identity()
             || super::committed(&store, &state.transaction)?
                 .antigravity_state_after()?

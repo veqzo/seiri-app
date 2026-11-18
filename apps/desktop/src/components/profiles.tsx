@@ -3,6 +3,8 @@ import { CircleX, Layers3, Plus, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/profile-editor";
 import { ActivationPreview } from "@/components/activation-preview";
+import { GroupActivationPreview } from "@/components/group-activation-preview";
+import { isGroupProfile } from "@/lib/group-activation";
 import type { LibraryModel } from "@/lib/library";
 import {
   formatTokens,
@@ -99,7 +101,7 @@ export function Profiles({
   const Heading = project ? "h2" : "h1";
   const busy = loading || saving;
   const previewTargets = model.profiles.find((profile) => profile.name === previewName)?.targets;
-  const canPreview = (targets: string[]) => targets.length === 1 && (targets[0] === "claude" || (!project && (targets[0] === "codex" || targets[0] === "antigravity")));
+  const canPreview = (targets: string[]) => isGroupProfile(targets) ? !project : targets.length === 1 && (targets[0] === "claude" || (!project && (targets[0] === "codex" || targets[0] === "antigravity")));
 
   useLayoutEffect(() => {
     if (!previewName && restorePreviewFocus.current) {
@@ -314,6 +316,12 @@ export function Profiles({
           </div>
         ) : previewName && (!previewTargets || !canPreview(previewTargets)) ? (
           <div className="empty-state"><p>Activation is unavailable for these target agents.</p><Button onClick={() => { setPreviewName(null); onEditingChange(false); }}>Close</Button></div>
+        ) : previewName && previewTargets && isGroupProfile(previewTargets) ? (
+          <GroupActivationPreview name={previewName} targets={previewTargets} onClose={() => {
+            restorePreviewFocus.current = true;
+            setPreviewName(null);
+            onEditingChange(false);
+          }} />
         ) : previewName ? (
           <ActivationPreview name={previewName} project={project} agent={previewTargets?.[0] === "codex" ? "codex" : previewTargets?.[0] === "antigravity" ? "antigravity" : "claude"} onClose={() => {
             restorePreviewFocus.current = true;

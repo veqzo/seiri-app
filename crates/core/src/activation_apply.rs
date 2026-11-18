@@ -37,6 +37,7 @@ mod codex_profile;
 mod codex_state;
 mod codex_undo;
 mod group;
+mod group_status;
 mod mcp;
 mod project;
 mod release;
@@ -47,6 +48,7 @@ pub use group::{
     prepare_group_with_vault, recover_group_with_vault, undo_group_with_vault, GroupDraft,
     GroupPlan, GroupRoots,
 };
+pub use group_status::{group_status_with_vault, GroupStatus};
 pub use project::{
     active_profile, pending_scope, prepare_project, prepare_project_with_vault, release_project,
     undo_project, undo_project_with_vault,
@@ -97,6 +99,8 @@ pub enum ActivationError {
     /// The active state was written by a mixed activation; its group record cannot be
     /// read as one agent's record, so planning over it is refused.
     GroupState,
+    /// A mixed-target activation is pending and blocks the single-agent scopes.
+    GroupPending,
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -124,6 +128,7 @@ impl std::fmt::Display for ActivationError {
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
             Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
             Self::GroupState => "The active setup of this agent came from a mixed-target activation. A new activation can replace it, but undoing one agent alone is not available. Undo the whole group instead; the files and the group backup stay unchanged.",
+            Self::GroupPending => "A mixed-target activation is pending. Recover the whole group first; recovering one agent alone is not available. The files and the group backup stay unchanged.",
             Self::AntigravityMcpFile => "Antigravity mcp_config.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
         })
     }
@@ -134,6 +139,12 @@ pub struct PlanCache {
     cached: Option<CachedPlan>,
     codex_cached: Option<CachedCodexPlan>,
     antigravity_cached: Option<CachedAntigravityPlan>,
+    group_cached: Option<CachedGroupPlan>,
+}
+struct CachedGroupPlan {
+    token: String,
+    created: std::time::Instant,
+    plan: GroupPlan,
 }
 struct CachedAntigravityPlan {
     token: String,
@@ -182,6 +193,34 @@ impl PlanCache {
         self.cached = None;
         self.codex_cached = None;
         self.antigravity_cached = None;
+        self.group_cached = None;
+    }
+    pub fn replace_group(&mut self, draft: GroupDraft) -> Result<PreparedView, ActivationError> {
+        self.invalidate();
+        let token = if let Some(plan) = draft.plan {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(|_| ActivationError::Unavailable)?;
+            let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.group_cached = Some(CachedGroupPlan {
+                token: token.clone(),
+                created: std::time::Instant::now(),
+                plan,
+            });
+            Some(token)
+        } else {
+            None
+        };
+        Ok(PreparedView {
+            view: draft.view,
+            token,
+        })
+    }
+    pub fn take_group(&mut self, token: &str) -> Result<GroupPlan, ActivationError> {
+        let cached = self.group_cached.take().ok_or(ActivationError::Expired)?;
+        if token != cached.token || cached.created.elapsed() > std::time::Duration::from_secs(300) {
+            return Err(ActivationError::Expired);
+        }
+        Ok(cached.plan)
     }
     pub fn replace_antigravity(
         &mut self,

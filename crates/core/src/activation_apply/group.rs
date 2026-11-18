@@ -261,7 +261,7 @@ pub fn recover_group_with_vault(
 }
 
 /// Opens the scopes of every agent a group can touch, each under the shared vault.
-fn open_stores(
+pub(super) fn open_stores(
     seiri: &Path,
     roots: GroupRoots,
     vault: Arc<dyn Vault>,
@@ -311,7 +311,7 @@ pub fn undo_group_with_vault(
 
 /// The one group record that the active states of the scopes name. Two different groups,
 /// or none, are a conflict.
-fn active_group(stores: &[FileTransactions]) -> Result<String, ActivationError> {
+pub(super) fn active_group(stores: &[FileTransactions]) -> Result<String, ActivationError> {
     // `open_stores` returns the scopes in the order Claude, Codex, Antigravity.
     let [claude, codex, antigravity] = stores else {
         return Err(ActivationError::Unavailable);

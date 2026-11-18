@@ -2,10 +2,11 @@
 //! no real agent configuration or keyring access.
 use seiri_core::{
     activation_apply::{
-        prepare_antigravity_with_vault, prepare_group_with_vault, prepare_with_vault,
-        recover_group_with_vault, release_mcp_coordinated_with_vault, release_mcp_with_vault,
-        undo_antigravity_with_vault, undo_codex_with_vault, undo_group_with_vault, undo_with_vault,
-        ActivationError, GroupDraft, GroupRoots, SkillMode,
+        antigravity_status_with_vault, group_status_with_vault, prepare_antigravity_with_vault,
+        prepare_group_with_vault, prepare_with_vault, recover_group_with_vault,
+        release_mcp_coordinated_with_vault, release_mcp_with_vault, undo_antigravity_with_vault,
+        undo_codex_with_vault, undo_group_with_vault, undo_with_vault, ActivationError, GroupDraft,
+        GroupRoots, GroupStatus, SkillMode,
     },
     backup_crypto::{BackupKeyError, BackupKeys},
     file_transactions::{AntigravityRoots, CodexProfileRoots, TransactionRecord},
@@ -129,6 +130,9 @@ impl Fixture {
             acknowledged,
             self.vault.clone(),
         )
+    }
+    fn status(&self) -> GroupStatus {
+        group_status_with_vault(&self.root.join("seiri"), self.roots(), self.vault.clone()).unwrap()
     }
     fn no_pending(&self) -> bool {
         fs::symlink_metadata(self.root.join("seiri/activation-pending.json")).is_err()
@@ -565,4 +569,121 @@ fn group_roots_reject_overlapping_or_home_roots() {
         &path("home"),
     )
     .is_err());
+}
+
+#[test]
+fn status_reports_idle_undoable_drifted_and_released_groups() {
+    let f = Fixture::new();
+    assert_eq!(f.status(), GroupStatus::default());
+    f.profile("pair", "'claude','codex'", "instructions='main'");
+    f.apply_group("pair");
+    let status = f.status();
+    assert!(status.undoable && !status.pending && !status.released && !status.release_required);
+    // Drift is not part of the read-only status; the undo itself reports it.
+    f.file("codex/AGENTS.md", "edited");
+    assert!(f.status().undoable);
+    f.lose_key();
+    f.release().unwrap();
+    let status = f.status();
+    assert!(status.released && !status.undoable && !status.pending);
+}
+
+#[test]
+fn status_reports_a_pending_group_and_the_lost_key_release() {
+    let f = Fixture::new();
+    f.profile("pair", "'claude','codex'", "instructions='main'");
+    f.apply_group("pair");
+    f.vault.backup_key(true).unwrap();
+    f.file(
+        "seiri/activation-pending.json",
+        r#"{"groupVersion":99,"id":"unknown"}"#,
+    );
+    let status = f.status();
+    assert!(
+        status.pending && !status.undoable && !status.release_required,
+        "{status:?}"
+    );
+    f.lose_key();
+    assert!(f.status().release_required);
+}
+
+#[test]
+fn single_agent_status_names_the_group_instead_of_a_generic_error() {
+    let f = Fixture::new();
+    f.profile("pair", "'claude','antigravity'", "instructions='main'");
+    f.apply_group("pair");
+    let status = antigravity_status_with_vault(
+        AntigravityRoots::capture(
+            &f.root.join("seiri"),
+            &f.root.join("antigravity"),
+            &f.root.join("claude"),
+            &f.root.join("codex"),
+            &f.root.join("agents"),
+            &f.root.join("home"),
+        )
+        .unwrap(),
+        f.vault.clone(),
+    );
+    assert!(matches!(status, Err(ActivationError::GroupState)));
+    f.file(
+        "seiri/activation-pending.json",
+        r#"{"groupVersion":10,"id":"1-2-3"}"#,
+    );
+    let status = antigravity_status_with_vault(
+        AntigravityRoots::capture(
+            &f.root.join("seiri"),
+            &f.root.join("antigravity"),
+            &f.root.join("claude"),
+            &f.root.join("codex"),
+            &f.root.join("agents"),
+            &f.root.join("home"),
+        )
+        .unwrap(),
+        f.vault.clone(),
+    );
+    assert!(matches!(status, Err(ActivationError::GroupPending)));
+}
+
+#[test]
+fn cached_group_plans_are_single_use_and_invalidated() {
+    use seiri_core::activation_apply::PlanCache;
+    let f = Fixture::new();
+    f.profile("pair", "'claude','codex'", "instructions='main'");
+    let mut cache = PlanCache::default();
+    let token = cache
+        .replace_group(f.prepare("pair"))
+        .unwrap()
+        .token
+        .unwrap();
+    assert_eq!(token.len(), 32);
+    assert!(cache.take_group("wrong").is_err());
+    // A wrong token consumes the slot.
+    assert!(cache.take_group(&token).is_err());
+    let token = cache
+        .replace_group(f.prepare("pair"))
+        .unwrap()
+        .token
+        .unwrap();
+    assert!(cache.take_group(&token).is_ok());
+    assert!(cache.take_group(&token).is_err());
+    let old = cache
+        .replace_group(f.prepare("pair"))
+        .unwrap()
+        .token
+        .unwrap();
+    let new = cache
+        .replace_group(f.prepare("pair"))
+        .unwrap()
+        .token
+        .unwrap();
+    assert_ne!(old, new);
+    assert!(cache.take_group(&old).is_err());
+    assert!(cache.take_group(&new).is_err());
+    let token = cache
+        .replace_group(f.prepare("pair"))
+        .unwrap()
+        .token
+        .unwrap();
+    cache.invalidate();
+    assert!(cache.take_group(&token).is_err());
 }

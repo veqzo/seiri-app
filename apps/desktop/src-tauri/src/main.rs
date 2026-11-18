@@ -10,6 +10,7 @@ mod antigravity_activation;
 mod codex_activation;
 mod doctor;
 mod first_run;
+mod group_activation;
 mod library;
 mod profiles;
 mod projects;
@@ -76,6 +77,11 @@ fn main() {
             codex_activation::undo_codex_activation,
             codex_activation::recover_codex_activation,
             codex_activation::release_codex_mcp_ownership,
+            group_activation::preview_group_activation,
+            group_activation::status_group_activation,
+            group_activation::apply_group_activation,
+            group_activation::undo_group_activation,
+            group_activation::recover_group_activation,
             doctor::run_doctor,
             first_run::detect_setup,
             library::list_library,

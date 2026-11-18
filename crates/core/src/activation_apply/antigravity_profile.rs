@@ -1,6 +1,6 @@
 //! Antigravity profile planning and activation using identity-bound transaction roots.
 use super::{
-    acknowledge, antigravity_state, charge, desired_agent_files, key, mcp, ActivationError,
+    acknowledge, antigravity_state, charge, desired_agent_files_for, key, mcp, ActivationError,
     ActivationView, Archives, ChangeSummary, Desired, DesiredFiles, Location, SkillMode,
 };
 use crate::{
@@ -79,18 +79,18 @@ pub fn antigravity_status_with_vault(
 }
 
 pub struct AntigravityPlan {
-    transactions: FileTransactions,
+    pub(super) transactions: FileTransactions,
     seiri: PathBuf,
     vault: Arc<dyn Vault>,
     profile: String,
     profile_source: String,
     desired: DesiredFiles,
     resolved: BTreeMap<String, crate::mcp_overlay::Bytes>,
-    id: String,
-    changes: Vec<FileChange>,
+    pub(super) id: String,
+    pub(super) changes: Vec<FileChange>,
     names: Vec<String>,
     mcp_index: Option<usize>,
-    new_skills: BTreeSet<String>,
+    pub(super) new_skills: BTreeSet<String>,
 }
 
 pub fn prepare_antigravity_with_vault(
@@ -100,13 +100,31 @@ pub fn prepare_antigravity_with_vault(
     _mode: SkillMode,
     vault: Arc<dyn Vault>,
 ) -> AntigravityDraft {
+    prepare_antigravity_inner(profiles, roots, name, vault, None)
+}
+
+/// `group` is the id of a mixed activation (ADR 0037): the plan uses that id and the group
+/// gate; every other check is the single-scope check.
+pub(super) fn prepare_antigravity_inner(
+    profiles: &ProfileStore,
+    roots: AntigravityRoots,
+    name: &str,
+    vault: Arc<dyn Vault>,
+    group: Option<&str>,
+) -> AntigravityDraft {
     let mut view = ActivationView::empty();
     let result = (|| {
         let seiri = roots.seiri_path().to_owned();
         let document = profiles
             .load(name)
             .map_err(|_| ActivationError::Unavailable)?;
-        let desired = desired_agent_files(&document, &seiri, Scope::Global, AgentId::Antigravity)?;
+        let desired = desired_agent_files_for(
+            &document,
+            &seiri,
+            Scope::Global,
+            AgentId::Antigravity,
+            group.is_some(),
+        )?;
         let initial = FileTransactions::open_antigravity_with_keys(roots, vault.clone())?;
         if desired.values().any(|file| {
             file.target == TargetFile::AntigravityInstructions && file.bytes.len() > 24_000
@@ -129,8 +147,7 @@ pub fn prepare_antigravity_with_vault(
         let state = antigravity_state::parse(state_bytes.as_deref())?;
         if let Some(state) = &state {
             if Some(state.antigravity_identity) != initial.scope_identity()
-                || initial
-                    .committed_archive(&state.transaction)?
+                || super::committed(&initial, &state.transaction)?
                     .antigravity_state_after()?
                     .as_ref()
                     != state_bytes.as_ref()
@@ -164,7 +181,7 @@ pub fn prepare_antigravity_with_vault(
                 old.insert(key(&file.target)?, file);
             }
         }
-        let id = unique_id();
+        let id = group.map_or_else(unique_id, str::to_owned);
         let sources = copy_desired(&desired);
         let mut new_skills = BTreeSet::new();
         for file in desired.values() {
@@ -281,14 +298,32 @@ impl AntigravityPlan {
         acknowledged: bool,
     ) -> Result<TransactionRecord, ActivationError> {
         acknowledge(acknowledged)?;
+        self.revalidate(profiles, false)?;
+        self.transactions
+            .apply_antigravity_named(self.id, self.changes, &self.new_skills, bind_skills)
+            .map_err(Into::into)
+    }
+
+    /// The reloaded profile, library files, MCP values and absent new skills must still
+    /// match the plan.
+    pub(super) fn revalidate(
+        &self,
+        profiles: &ProfileStore,
+        group: bool,
+    ) -> Result<(), ActivationError> {
         let document = profiles
             .load(&self.profile)
             .map_err(|_| ActivationError::Conflict)?;
         if document.to_toml() != self.profile_source {
             return Err(ActivationError::Conflict);
         }
-        let actual =
-            desired_agent_files(&document, &self.seiri, Scope::Global, AgentId::Antigravity)?;
+        let actual = desired_agent_files_for(
+            &document,
+            &self.seiri,
+            Scope::Global,
+            AgentId::Antigravity,
+            group,
+        )?;
         if actual.len() != self.desired.len()
             || actual.iter().any(|(key, item)| {
                 self.desired
@@ -309,30 +344,29 @@ impl AntigravityPlan {
                 return Err(ActivationError::Conflict);
             }
         }
-        self.transactions
-            .apply_antigravity_named(
-                self.id,
-                self.changes,
-                &self.new_skills,
-                |bindings, changes| {
-                    let change = changes
-                        .iter_mut()
-                        .find(|c| c.target == TargetFile::AntigravityState)
-                        .ok_or(crate::file_transactions::TransactionError::Invalid)?;
-                    let mut state = antigravity_state::parse(change.replacement.as_deref())
-                        .map_err(|_| crate::file_transactions::TransactionError::Invalid)?
-                        .ok_or(crate::file_transactions::TransactionError::Invalid)?;
-                    state.skills = bindings.clone();
-                    let bytes = serde_json::to_vec(&state)
-                        .map_err(|_| crate::file_transactions::TransactionError::Invalid)?;
-                    antigravity_state::parse(Some(&bytes))
-                        .map_err(|_| crate::file_transactions::TransactionError::Invalid)?;
-                    change.replacement = Some(bytes);
-                    Ok(())
-                },
-            )
-            .map_err(Into::into)
+        Ok(())
     }
+}
+
+/// Writes the created skill directory bindings into the planned Antigravity state.
+#[allow(clippy::ptr_arg)] // the finalize hook type is fixed by `SkillFinalize`
+pub(super) fn bind_skills(
+    bindings: &BTreeMap<String, (u64, u64)>,
+    changes: &mut Vec<FileChange>,
+) -> Result<(), crate::file_transactions::TransactionError> {
+    use crate::file_transactions::TransactionError::Invalid;
+    let change = changes
+        .iter_mut()
+        .find(|c| c.target == TargetFile::AntigravityState)
+        .ok_or(Invalid)?;
+    let mut state = antigravity_state::parse(change.replacement.as_deref())
+        .map_err(|_| Invalid)?
+        .ok_or(Invalid)?;
+    state.skills = bindings.clone();
+    let bytes = serde_json::to_vec(&state).map_err(|_| Invalid)?;
+    antigravity_state::parse(Some(&bytes)).map_err(|_| Invalid)?;
+    change.replacement = Some(bytes);
+    Ok(())
 }
 
 fn plan_files(

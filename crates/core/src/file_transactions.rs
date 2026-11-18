@@ -216,7 +216,7 @@ pub enum Recovery {
     Completed(TransactionRecord),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     target: TargetFile,
@@ -1144,6 +1144,9 @@ mod antigravity;
 pub use antigravity::AntigravityRoots;
 pub(crate) use codex::SkillRootBinding;
 mod fs_ops;
+mod group;
+use group::Capture;
+pub use group::{apply_group, recover_group, GroupMember, SkillFinalize};
 mod links;
 mod mcp_config;
 mod project;

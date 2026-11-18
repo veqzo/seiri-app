@@ -81,6 +81,10 @@ export const allowedReaders = new Map([
     },
   ],
   [
+    "crates/core/src/file_transactions/group.rs",
+    { reason: "FileTransactions::read uses safe_fs", allow: [PATH_READ] },
+  ],
+  [
     "crates/core/src/file_transactions/mcp_config.rs",
     {
       reason: "backup_crypto::open decrypts bytes in memory; ~/.claude.json reads use safe_fs",

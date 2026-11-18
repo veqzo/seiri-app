@@ -118,6 +118,24 @@ impl FileTransactions {
         Ok(transactions)
     }
 
+    /// The rechecked root capture of an attached Antigravity scope.
+    pub(super) fn antigravity_capture(&self) -> Result<Option<Capture>, TransactionError> {
+        let Some(roots) = self
+            .antigravity
+            .as_ref()
+            .and_then(|scope| scope.roots.as_ref())
+        else {
+            return Ok(None);
+        };
+        roots.recheck()?;
+        Ok(Some(Capture {
+            claude: roots.identities[2],
+            codex: roots.identities[3],
+            agents: roots.identities[4],
+            home: roots.identities[5],
+        }))
+    }
+
     /// A fixed state-only scope for releasing ownership when the config home moved.
     /// It reads and writes only the Antigravity state in the Seiri root.
     pub(crate) fn open_detached_antigravity_state(
@@ -277,11 +295,23 @@ impl FileTransactions {
         if !self.matches_pending(&pending) {
             return Err(TransactionError::RecoveryRequired);
         }
+        self.write_antigravity_config(&pending.id, bytes, expected, after_flush)
+    }
+
+    /// The guarded config publication for the record `id`; the caller proves that `id`
+    /// is the pending single-scope record or the pending group.
+    pub(super) fn write_antigravity_config(
+        &self,
+        id: &str,
+        bytes: Option<&[u8]>,
+        expected: &Option<Vec<u8>>,
+        after_flush: impl FnOnce(),
+    ) -> Result<(), TransactionError> {
         let Some(bytes) = bytes else {
             return Err(TransactionError::Conflict);
         };
         let root = self.antigravity_root()?;
-        let temporary = temporary_name(&pending.id)?;
+        let temporary = temporary_name(id)?;
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -304,7 +334,7 @@ impl FileTransactions {
         })();
         if result.is_err() {
             // A failed cleanup leaves the reserved entry for recovery to handle.
-            let _ = self.clean_antigravity_temporary(&pending.id);
+            let _ = self.clean_antigravity_temporary(id);
         }
         result
     }
@@ -355,7 +385,11 @@ impl FileTransactions {
     /// Stages an empty directory in the reserved temporary entry of the bound skills
     /// parent and publishes it by the handle-relative rename. The name must not exist.
     /// The journal then fills the bound directory, so rollback stays file-exact.
-    fn publish_antigravity_skill(&self, id: &str, name: &str) -> Result<(), TransactionError> {
+    pub(super) fn publish_antigravity_skill(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<(), TransactionError> {
         validate_name(name).map_err(|_| TransactionError::Invalid)?;
         let root = self.antigravity_root()?;
         let skills = child(&root, SKILLS, true)?;
@@ -395,7 +429,7 @@ impl FileTransactions {
 
     /// Removes directories that this call created, only while they are still empty and
     /// still carry the bound identity. Used when no durable record exists.
-    fn discard_antigravity_skills(&self, created: &[String]) {
+    pub(super) fn discard_antigravity_skills(&self, created: &[String]) {
         let Ok(root) = self.antigravity_root() else {
             return;
         };
@@ -424,6 +458,35 @@ impl FileTransactions {
                 let _ = skills.remove_dir(name);
             }
         }
+    }
+
+    /// Creates the new skill directories below the bound skills parent, each bound by
+    /// identity. A failure removes the directories created so far.
+    pub(super) fn create_antigravity_skills(
+        &self,
+        id: &str,
+        new_skills: &BTreeSet<String>,
+    ) -> Result<Vec<String>, TransactionError> {
+        let retained = self.antigravity_skill_identities()?;
+        let names: BTreeSet<_> = retained.keys().chain(new_skills.iter()).collect();
+        if names.len() > 512 {
+            return Err(TransactionError::Limit);
+        }
+        for name in new_skills {
+            validate_name(name).map_err(|_| TransactionError::Invalid)?;
+            if retained.contains_key(name) {
+                return Err(TransactionError::Invalid);
+            }
+        }
+        let mut created = Vec::new();
+        for name in new_skills {
+            if let Err(error) = self.publish_antigravity_skill(id, name) {
+                self.discard_antigravity_skills(&created);
+                return Err(error);
+            }
+            created.push(name.clone());
+        }
+        Ok(created)
     }
 
     pub(crate) fn apply_antigravity_named(
@@ -459,25 +522,7 @@ impl FileTransactions {
         for change in &changes {
             self.check_target(&change.target, &change.expected)?;
         }
-        let retained = self.antigravity_skill_identities()?;
-        let names: BTreeSet<_> = retained.keys().chain(new_skills.iter()).collect();
-        if names.len() > 512 {
-            return Err(TransactionError::Limit);
-        }
-        for name in new_skills {
-            validate_name(name).map_err(|_| TransactionError::Invalid)?;
-            if retained.contains_key(name) {
-                return Err(TransactionError::Invalid);
-            }
-        }
-        let mut created = Vec::new();
-        for name in new_skills {
-            if let Err(error) = self.publish_antigravity_skill(&id, name) {
-                self.discard_antigravity_skills(&created);
-                return Err(error);
-            }
-            created.push(name.clone());
-        }
+        let created = self.create_antigravity_skills(&id, new_skills)?;
         let result = self
             .antigravity_skill_identities()
             .and_then(|bindings| finalize(&bindings, &mut changes))

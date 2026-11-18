@@ -1,8 +1,8 @@
 //! Codex profile planning and activation using identity-bound transaction roots.
 use super::{
-    acknowledge, charge, codex_mcp, codex_state, desired_agent_files, insert, key, snapshot_files,
-    ActivationError, ActivationView, Archives, ChangeSummary, Desired, DesiredFiles, LinkPlan,
-    Location, SkillFile, SkillMode,
+    acknowledge, charge, codex_mcp, codex_state, desired_agent_files_for, insert, key,
+    snapshot_files, ActivationError, ActivationView, Archives, ChangeSummary, Desired,
+    DesiredFiles, LinkPlan, Location, SkillFile, SkillMode,
 };
 use crate::{
     backup_crypto::Vault,
@@ -26,15 +26,15 @@ pub struct CodexDraft {
 }
 
 pub struct CodexPlan {
-    transactions: FileTransactions,
+    pub(super) transactions: FileTransactions,
     seiri: PathBuf,
     vault: Arc<dyn Vault>,
     profile: String,
     profile_source: String,
     desired: DesiredFiles,
-    links: BTreeMap<String, LinkPlan>,
-    id: String,
-    changes: Vec<FileChange>,
+    pub(super) links: BTreeMap<String, LinkPlan>,
+    pub(super) id: String,
+    pub(super) changes: Vec<FileChange>,
     names: Vec<String>,
     mcp_index: Option<usize>,
 }
@@ -46,13 +46,32 @@ pub fn prepare_codex_with_vault(
     mode: SkillMode,
     vault: Arc<dyn Vault>,
 ) -> CodexDraft {
+    prepare_codex_inner(profiles, roots, name, mode, vault, None)
+}
+
+/// `group` is the id of a mixed activation (ADR 0037): the plan uses that id and the group
+/// gate; every other check is the single-scope check.
+pub(super) fn prepare_codex_inner(
+    profiles: &ProfileStore,
+    roots: CodexProfileRoots,
+    name: &str,
+    mode: SkillMode,
+    vault: Arc<dyn Vault>,
+    group: Option<&str>,
+) -> CodexDraft {
     let mut view = ActivationView::empty();
     let result = (|| {
         let seiri = roots.seiri_path().to_owned();
         let document = profiles
             .load(name)
             .map_err(|_| ActivationError::Unavailable)?;
-        let mut desired = desired_agent_files(&document, &seiri, Scope::Global, AgentId::Codex)?;
+        let mut desired = desired_agent_files_for(
+            &document,
+            &seiri,
+            Scope::Global,
+            AgentId::Codex,
+            group.is_some(),
+        )?;
         let initial = FileTransactions::open_codex_profile_with_keys(roots, vault.clone())?;
         if desired
             .values()
@@ -86,8 +105,7 @@ pub fn prepare_codex_with_vault(
         if let Some(state) = &state {
             if Some(state.codex_identity) != initial.scope_identity()
                 || Some(state.skill_root) != initial.skill_root_binding()
-                || initial
-                    .committed_archive(&state.transaction)?
+                || super::committed(&initial, &state.transaction)?
                     .codex_state_after()?
                     .as_ref()
                     != state_bytes.as_ref()
@@ -133,7 +151,7 @@ pub fn prepare_codex_with_vault(
                 old.insert(key(&file.target)?, file);
             }
         }
-        let id = unique_id();
+        let id = group.map_or_else(unique_id, str::to_owned);
         let sources = copy_desired(&desired);
         let mode = super::effective_skill_mode(mode, cfg!(windows));
         let links = plan_links(
@@ -247,13 +265,35 @@ impl CodexPlan {
         acknowledged: bool,
     ) -> Result<TransactionRecord, ActivationError> {
         acknowledge(acknowledged)?;
+        self.revalidate(profiles, false)?;
+        crate::file_transactions::guard_link_changes(&self.changes)?;
+        for (name, link) in &self.links {
+            if link.new {
+                self.transactions
+                    .write_snapshot(&self.id, name, &link.files)?;
+            } else if snapshot_files(&self.seiri, &link.id, name, &mut 0)? != link.files {
+                return Err(ActivationError::Conflict);
+            }
+        }
+        self.transactions
+            .apply_named(self.id, self.changes)
+            .map_err(Into::into)
+    }
+
+    /// The reloaded profile, library files and MCP values must still match the plan.
+    pub(super) fn revalidate(
+        &self,
+        profiles: &ProfileStore,
+        group: bool,
+    ) -> Result<(), ActivationError> {
         let document = profiles
             .load(&self.profile)
             .map_err(|_| ActivationError::Conflict)?;
         if document.to_toml() != self.profile_source {
             return Err(ActivationError::Conflict);
         }
-        let actual = desired_agent_files(&document, &self.seiri, Scope::Global, AgentId::Codex)?;
+        let actual =
+            desired_agent_files_for(&document, &self.seiri, Scope::Global, AgentId::Codex, group)?;
         if actual.len() != self.desired.len()
             || actual.iter().any(|(key, item)| {
                 self.desired
@@ -282,18 +322,7 @@ impl CodexPlan {
                 }
             }
         }
-        crate::file_transactions::guard_link_changes(&self.changes)?;
-        for (name, link) in &self.links {
-            if link.new {
-                self.transactions
-                    .write_snapshot(&self.id, name, &link.files)?;
-            } else if snapshot_files(&self.seiri, &link.id, name, &mut 0)? != link.files {
-                return Err(ActivationError::Conflict);
-            }
-        }
-        self.transactions
-            .apply_named(self.id, self.changes)
-            .map_err(Into::into)
+        Ok(())
     }
 }
 

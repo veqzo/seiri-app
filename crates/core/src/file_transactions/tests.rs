@@ -1036,6 +1036,7 @@ fn legacy_key_release_refuses_any_codex_state_before_touching_other_scopes() {
 mod antigravity;
 mod antigravity_release;
 mod codex;
+mod group;
 mod group_pointer_compatibility;
 
 #[cfg(unix)]

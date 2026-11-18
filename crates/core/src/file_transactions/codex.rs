@@ -37,6 +37,10 @@ impl CodexProfileRoots {
         &self.paths[0]
     }
 
+    pub(crate) fn claude_identity(&self) -> (u64, u64) {
+        self.identities[3]
+    }
+
     fn binding(&self) -> SkillRootBinding {
         SkillRootBinding {
             agents: self.identities[2],
@@ -223,6 +227,24 @@ impl FileTransactions {
             .ok_or(TransactionError::Invalid)?
             .profile_roots = Some(roots);
         Ok(transactions)
+    }
+
+    /// The rechecked root capture of an attached Codex profile scope.
+    pub(super) fn codex_capture(&self) -> Result<Option<Capture>, TransactionError> {
+        let Some(roots) = self
+            .codex
+            .as_ref()
+            .and_then(|scope| scope.profile_roots.as_ref())
+        else {
+            return Ok(None);
+        };
+        roots.recheck()?;
+        Ok(Some(Capture {
+            claude: roots.identities[3],
+            codex: roots.identities[1],
+            agents: roots.identities[2],
+            home: roots.identities[4],
+        }))
     }
 
     pub(crate) fn skill_root_binding(&self) -> Option<SkillRootBinding> {
@@ -638,6 +660,18 @@ impl FileTransactions {
         if !self.matches_pending(&pending) {
             return Err(TransactionError::RecoveryRequired);
         }
+        self.write_codex_config(&pending.id, bytes, expected, after_flush)
+    }
+
+    /// The guarded config publication for the record `id`; the caller proves that `id`
+    /// is the pending single-scope record or the pending group.
+    pub(super) fn write_codex_config(
+        &self,
+        id: &str,
+        bytes: Option<&[u8]>,
+        expected: &Option<Vec<u8>>,
+        after_flush: impl FnOnce(),
+    ) -> Result<(), TransactionError> {
         let root = self.codex_root()?;
         let Some(bytes) = bytes else {
             self.check_target(&TargetFile::CodexMcpConfig, expected)?;
@@ -647,7 +681,7 @@ impl FileTransactions {
                 Err(error) => Err(unavailable(error)),
             };
         };
-        let temporary = temporary_name(&pending.id)?;
+        let temporary = temporary_name(id)?;
         let mut options = OpenOptions::new();
         options
             .write(true)

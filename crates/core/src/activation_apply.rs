@@ -36,12 +36,16 @@ mod codex_mcp;
 mod codex_profile;
 mod codex_state;
 mod codex_undo;
+mod group;
 mod mcp;
 mod project;
 mod release;
 pub use codex_profile::{prepare_codex_with_vault, CodexDraft, CodexPlan};
 pub use codex_state::{recover_codex_with_vault, release_codex_mcp_with_vault};
 pub use codex_undo::undo_codex_with_vault;
+pub use group::{
+    prepare_group_with_vault, recover_group_with_vault, GroupDraft, GroupPlan, GroupRoots,
+};
 pub use project::{
     active_profile, pending_scope, prepare_project, prepare_project_with_vault, release_project,
     undo_project, undo_project_with_vault,
@@ -89,6 +93,9 @@ pub enum ActivationError {
     Secret,
     AntigravityUnsupported,
     AntigravityMcpFile,
+    /// The active state was written by a mixed activation; its group record cannot be
+    /// read as one agent's record, so planning over it is refused.
+    GroupState,
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -115,6 +122,7 @@ impl std::fmt::Display for ActivationError {
             Self::ProjectMcpAmbiguous => "More than one project entry in ~/.claude.json matches this project folder. Remove the duplicates in Claude Code, then refresh the preview.",
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
             Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
+            Self::GroupState => "The active setup of this agent came from a mixed-target activation. Replacing or undoing it is not available yet; the files and the group backup stay unchanged.",
             Self::AntigravityMcpFile => "Antigravity mcp_config.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
         })
     }
@@ -417,6 +425,20 @@ pub fn prepare_with_vault(
     mode: SkillMode,
     vault: Arc<dyn Vault>,
 ) -> Draft {
+    prepare_inner(store, seiri, claude, name, mode, vault, None)
+}
+
+/// `group` is the id of a mixed activation (ADR 0037): the plan then uses that id and the
+/// group gate, and refuses links.
+fn prepare_inner(
+    store: &ProfileStore,
+    seiri: &Path,
+    claude: &Path,
+    name: &str,
+    mode: SkillMode,
+    vault: Arc<dyn Vault>,
+    group: Option<&str>,
+) -> Draft {
     let mut view = ActivationView::empty();
     let sessions = crate::session_detect::scan(claude);
     view.running_sessions = sessions.running;
@@ -446,7 +468,13 @@ pub fn prepare_with_vault(
             view.mcp_release = state.mcp.is_some();
         }
         let document = store.load(name).map_err(|_| ActivationError::Unavailable)?;
-        let mut desired = desired_files(&document, seiri, Scope::Global)?;
+        let mut desired = desired_agent_files_for(
+            &document,
+            seiri,
+            Scope::Global,
+            AgentId::Claude,
+            group.is_some(),
+        )?;
         let mut reads = desired.values().map(|file| file.bytes.len()).sum::<usize>()
             + state_bytes.as_ref().map_or(0, Vec::len);
         let mut archives = Archives {
@@ -468,7 +496,7 @@ pub fn prepare_with_vault(
                 old.insert(key(&file.target)?, file);
             }
         }
-        let id = unique_id();
+        let id = group.map_or_else(unique_id, str::to_owned);
         let links = plan_links(
             &transactions,
             seiri,
@@ -478,6 +506,9 @@ pub fn prepare_with_vault(
             &id,
             archives.reads,
         )?;
+        if group.is_some() && !links.is_empty() {
+            return Err(ActivationError::Unsupported);
+        }
         let FilePlan {
             files,
             mut changes,
@@ -583,29 +614,7 @@ impl PreparedActivation {
         acknowledged: bool,
     ) -> Result<TransactionRecord, ActivationError> {
         acknowledge(acknowledged)?;
-        let document = store
-            .load(&self.profile)
-            .map_err(|_| ActivationError::Conflict)?;
-        if document.to_toml() != self.profile_source {
-            return Err(ActivationError::Conflict);
-        }
-        if self.project.is_some() {
-            return Err(ActivationError::Conflict);
-        }
-        let mut desired = desired_files(&document, seiri, Scope::Global)
-            .map_err(|_| ActivationError::Conflict)?;
-        for (name, link) in &self.links {
-            if fold_link(&mut desired, name, &link.id)? != link.files {
-                return Err(ActivationError::Conflict);
-            }
-        }
-        self.check_sources(&desired)?;
-        let names: Vec<String> = self.mcp.keys().cloned().collect();
-        if document.summary().mcp.iter().collect::<BTreeSet<_>>() != names.iter().collect()
-            || mcp::resolve(seiri, &names, self.vault.as_ref())? != self.mcp
-        {
-            return Err(ActivationError::Conflict);
-        }
+        self.revalidate(store, seiri, false)?;
         let transactions = FileTransactions::open_with_keys(seiri, claude, self.vault.clone())?;
         file_transactions::guard_link_changes(&self.changes)?;
         for (name, link) in &self.links {
@@ -622,6 +631,40 @@ impl PreparedActivation {
 }
 
 impl PreparedActivation {
+    /// The reloaded profile, library files and MCP values must still match the plan.
+    fn revalidate(
+        &self,
+        store: &ProfileStore,
+        seiri: &Path,
+        group: bool,
+    ) -> Result<(), ActivationError> {
+        let document = store
+            .load(&self.profile)
+            .map_err(|_| ActivationError::Conflict)?;
+        if document.to_toml() != self.profile_source {
+            return Err(ActivationError::Conflict);
+        }
+        if self.project.is_some() {
+            return Err(ActivationError::Conflict);
+        }
+        let mut desired =
+            desired_agent_files_for(&document, seiri, Scope::Global, AgentId::Claude, group)
+                .map_err(|_| ActivationError::Conflict)?;
+        for (name, link) in &self.links {
+            if fold_link(&mut desired, name, &link.id)? != link.files {
+                return Err(ActivationError::Conflict);
+            }
+        }
+        self.check_sources(&desired)?;
+        let names: Vec<String> = self.mcp.keys().cloned().collect();
+        if document.summary().mcp.iter().collect::<BTreeSet<_>>() != names.iter().collect()
+            || mcp::resolve(seiri, &names, self.vault.as_ref())? != self.mcp
+        {
+            return Err(ActivationError::Conflict);
+        }
+        Ok(())
+    }
+
     /// The reloaded profile must still produce the planned bytes.
     fn check_sources(&self, desired: &DesiredFiles) -> Result<(), ActivationError> {
         if desired.len() != self.sources.len() {
@@ -891,11 +934,33 @@ fn desired_files(
     desired_agent_files(document, seiri, scope, AgentId::Claude)
 }
 
+/// The user-facing gate: the profile targets exactly this one agent.
 fn desired_agent_files(
     document: &ProfileDocument,
     seiri: &Path,
     scope: Scope,
     agent: AgentId,
+) -> Result<DesiredFiles, ActivationError> {
+    desired_agent_files_for(document, seiri, scope, agent, false)
+}
+
+/// Two or three distinct targets, the only shape a group accepts (ADR 0037).
+fn is_group_targets(targets: &[AgentId]) -> bool {
+    (2..=3).contains(&targets.len())
+        && targets
+            .iter()
+            .enumerate()
+            .all(|(index, target)| !targets[..index].contains(target))
+}
+
+/// `group` swaps the single-target check for the group check and additionally blocks
+/// subagents, commands and settings for every participant. Everything else is shared.
+fn desired_agent_files_for(
+    document: &ProfileDocument,
+    seiri: &Path,
+    scope: Scope,
+    agent: AgentId,
+    group: bool,
 ) -> Result<DesiredFiles, ActivationError> {
     let profile = document.summary();
     let unsupported = if agent == AgentId::Antigravity {
@@ -903,10 +968,17 @@ fn desired_agent_files(
     } else {
         ActivationError::Unsupported
     };
-    if profile.scope != scope || profile.targets != [agent] || document.has_tool_rules() {
+    let targeted = if group {
+        scope == Scope::Global
+            && is_group_targets(&profile.targets)
+            && profile.targets.contains(&agent)
+    } else {
+        profile.targets == [agent]
+    };
+    if profile.scope != scope || !targeted || document.has_tool_rules() {
         return Err(unsupported);
     }
-    if agent != AgentId::Claude
+    if (group || agent != AgentId::Claude)
         && (!profile.agents.is_empty()
             || !profile.commands.is_empty()
             || document
@@ -1182,6 +1254,14 @@ fn charge(reads: &mut usize, bytes: usize) -> Result<(), ActivationError> {
     }
 }
 
+/// A completed single-scope record. A group record is named as such, not as unavailable.
+fn committed(store: &FileTransactions, id: &str) -> Result<TransactionArchive, ActivationError> {
+    match store.committed_archive(id) {
+        Err(_) if store.is_group_record(id) => Err(ActivationError::GroupState),
+        other => other.map_err(Into::into),
+    }
+}
+
 struct Archives<'a> {
     store: &'a FileTransactions,
     records: BTreeMap<String, TransactionArchive>,
@@ -1193,7 +1273,7 @@ impl Archives<'_> {
             if self.records.len() >= MAX_ARCHIVES {
                 return Err(ActivationError::Limit);
             }
-            let archive = self.store.committed_archive(id)?;
+            let archive = committed(self.store, id)?;
             charge(self.reads, archive.manifest_bytes)?;
             self.records.insert(id.into(), archive);
         }
@@ -1216,6 +1296,9 @@ impl Archives<'_> {
         Ok(bytes)
     }
 }
+
+#[cfg(test)]
+mod group_gate_tests;
 
 #[cfg(test)]
 mod cache_tests {

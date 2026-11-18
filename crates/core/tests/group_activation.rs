@@ -2,9 +2,13 @@
 //! no real agent configuration or keyring access.
 use seiri_core::{
     activation_apply::{
-        prepare_group_with_vault, recover_group_with_vault, ActivationError, GroupDraft, GroupRoots,
+        prepare_antigravity_with_vault, prepare_group_with_vault, prepare_with_vault,
+        recover_group_with_vault, release_mcp_coordinated_with_vault, release_mcp_with_vault,
+        undo_antigravity_with_vault, undo_codex_with_vault, undo_group_with_vault, undo_with_vault,
+        ActivationError, GroupDraft, GroupRoots, SkillMode,
     },
     backup_crypto::{BackupKeyError, BackupKeys},
+    file_transactions::{AntigravityRoots, CodexProfileRoots, TransactionRecord},
     mcp::{SecretCleanupError, SecretReadError, SecretReader, SecretStore, SecretWriteError},
     profile_store::ProfileStore,
 };
@@ -247,24 +251,280 @@ fn unsupported_profile_shapes_block_every_participant() {
 }
 
 #[test]
-fn planning_over_a_group_owned_state_names_the_group() {
+fn single_agent_undo_rejects_group_state() {
+    let f = Fixture::new();
+    f.profile(
+        "all",
+        "'claude','codex','antigravity'",
+        "instructions='main'",
+    );
+    let id = f
+        .prepare("all")
+        .plan
+        .unwrap()
+        .apply(&f.store(), true)
+        .unwrap()
+        .id;
+    let path = |name: &str| f.root.join(name);
+    let codex = CodexProfileRoots::capture(
+        &path("seiri"),
+        &path("codex"),
+        &path("agents"),
+        &path("claude"),
+        &path("home"),
+    )
+    .unwrap();
+    let antigravity = AntigravityRoots::capture(
+        &path("seiri"),
+        &path("antigravity"),
+        &path("claude"),
+        &path("codex"),
+        &path("agents"),
+        &path("home"),
+    )
+    .unwrap();
+    assert!(matches!(
+        undo_with_vault(&path("seiri"), &path("claude"), &id, true, f.vault.clone()),
+        Err(ActivationError::GroupState)
+    ));
+    assert!(matches!(
+        undo_codex_with_vault(codex, &id, true, f.vault.clone()),
+        Err(ActivationError::GroupState)
+    ));
+    assert!(matches!(
+        undo_antigravity_with_vault(antigravity, &id, true, f.vault.clone()),
+        Err(ActivationError::GroupState)
+    ));
+}
+
+impl Fixture {
+    fn undo_group(&self) -> Result<TransactionRecord, ActivationError> {
+        undo_group_with_vault(
+            &self.root.join("seiri"),
+            self.roots(),
+            true,
+            self.vault.clone(),
+        )
+    }
+    fn release(&self) -> Result<(), ActivationError> {
+        let path = |name: &str| self.root.join(name);
+        release_mcp_coordinated_with_vault(
+            &path("seiri"),
+            &path("claude"),
+            &path("codex"),
+            &path("agents"),
+            &path("antigravity"),
+            &path("home"),
+            true,
+            self.vault.clone(),
+        )
+    }
+    fn legacy_release(&self) -> Result<(), ActivationError> {
+        release_mcp_with_vault(
+            &self.root.join("seiri"),
+            &self.root.join("claude"),
+            true,
+            self.vault.clone(),
+        )
+    }
+    fn lose_key(&self) {
+        *self.vault.key.lock().unwrap() = None;
+    }
+    fn apply_group(&self, name: &str) -> String {
+        let draft = self.prepare(name);
+        assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+        draft.plan.unwrap().apply(&self.store(), true).unwrap().id
+    }
+}
+
+#[test]
+fn a_group_sourced_setup_can_be_replaced_by_a_new_single_or_group_activation() {
     let f = Fixture::new();
     f.profile("pair", "'claude','codex'", "instructions='main'");
-    f.prepare("pair")
+    f.profile("solo", "'claude'", "instructions='main'\nskills=['helper']");
+    f.profile(
+        "trio",
+        "'claude','codex','antigravity'",
+        "instructions='main'",
+    );
+    let pair = f.apply_group("pair");
+    // A new single activation replaces the Claude state of the group.
+    let seiri = f.root.join("seiri");
+    let claude = f.root.join("claude");
+    let draft = prepare_with_vault(
+        &f.store(),
+        &seiri,
+        &claude,
+        "solo",
+        SkillMode::Copy,
+        f.vault.clone(),
+    );
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    draft
+        .plan
+        .unwrap()
+        .apply(&f.store(), &seiri, &claude, true)
+        .unwrap();
+    assert_eq!(
+        f.read("claude/skills/helper/SKILL.md").unwrap(),
+        "helper skill"
+    );
+    // A new group activation replaces the Codex state of the first group.
+    let trio = f.apply_group("trio");
+    assert_ne!(pair, trio);
+    assert!(f.read("antigravity/AGENTS.md").is_some());
+    assert!(f.no_pending());
+}
+
+#[test]
+fn group_undo_rejects_drift_without_a_change() {
+    let f = Fixture::new();
+    f.profile(
+        "trio",
+        "'claude','codex','antigravity'",
+        "instructions='main'\nskills=['helper']",
+    );
+    f.apply_group("trio");
+    f.file("codex/AGENTS.md", "edited");
+    let again = f.undo_group().map(|record| record.id);
+    assert!(matches!(again, Err(ActivationError::Conflict)), "{again:?}");
+    assert_eq!(f.read("codex/AGENTS.md").unwrap(), "edited");
+    for path in [
+        "claude/CLAUDE.md",
+        "antigravity/AGENTS.md",
+        "claude/skills/helper/SKILL.md",
+        "agents/skills/helper/SKILL.md",
+        "antigravity/skills/helper/SKILL.md",
+    ] {
+        assert!(f.read(path).is_some(), "{path}");
+    }
+    assert!(f.no_pending());
+}
+
+#[test]
+fn group_undo_rebinds_the_previous_antigravity_skills() {
+    let f = Fixture::new();
+    f.profile("anti", "'antigravity'", "skills=['other']");
+    f.file("seiri/library/skills/other/SKILL.md", "other skill");
+    f.profile(
+        "trio",
+        "'claude','codex','antigravity'",
+        "instructions='main'\nskills=['helper']",
+    );
+    let path = |name: &str| f.root.join(name);
+    let roots = AntigravityRoots::capture(
+        &path("seiri"),
+        &path("antigravity"),
+        &path("claude"),
+        &path("codex"),
+        &path("agents"),
+        &path("home"),
+    )
+    .unwrap();
+    prepare_antigravity_with_vault(&f.store(), roots, "anti", SkillMode::Copy, f.vault.clone())
         .plan
         .unwrap()
         .apply(&f.store(), true)
         .unwrap();
-    let draft = f.prepare("pair");
-    assert!(draft.plan.is_none());
-    assert!(draft
-        .view
-        .blockers
-        .contains(&ActivationError::GroupState.to_string()));
+    f.apply_group("trio");
+    // The previous skill folder is replaced by a new folder with another identity.
+    fs::remove_dir_all(path("antigravity/skills/other")).unwrap();
+    f.file("antigravity/skills/other/SKILL.md", "other skill");
+    let snapshot = [
+        "claude/CLAUDE.md",
+        "codex/AGENTS.md",
+        "antigravity/AGENTS.md",
+        "antigravity/skills/helper/SKILL.md",
+        "antigravity/skills/other/SKILL.md",
+    ]
+    .map(|name| f.read(name));
+    let backups = fs::read_dir(path("seiri/backups")).unwrap().count();
+    assert!(matches!(f.undo_group(), Err(ActivationError::Conflict)));
+    assert!(f.no_pending());
+    assert_eq!(
+        fs::read_dir(path("seiri/backups")).unwrap().count(),
+        backups
+    );
+    assert_eq!(
+        snapshot,
+        [
+            "claude/CLAUDE.md",
+            "codex/AGENTS.md",
+            "antigravity/AGENTS.md",
+            "antigravity/skills/helper/SKILL.md",
+            "antigravity/skills/other/SKILL.md",
+        ]
+        .map(|name| f.read(name))
+    );
+}
+
+#[test]
+fn group_undo_is_a_new_record_and_its_own_undo_restores_the_setup() {
+    let f = Fixture::new();
+    f.profile(
+        "trio",
+        "'claude','codex','antigravity'",
+        "instructions='main'\nskills=['helper']",
+    );
+    let first = f.apply_group("trio");
+    let record = f.undo_group().unwrap();
+    assert_ne!(record.id, first);
+    for path in [
+        "claude/CLAUDE.md",
+        "codex/AGENTS.md",
+        "antigravity/AGENTS.md",
+        "claude/skills/helper/SKILL.md",
+        "agents/skills/helper/SKILL.md",
+        "antigravity/skills/helper/SKILL.md",
+    ] {
+        assert!(f.read(path).is_none(), "{path}");
+    }
+    assert!(f.no_pending());
+    // The Antigravity skill ownership keeps the undo record active, so undoing it
+    // again is a redo under a third record.
+    let redo = f.undo_group().unwrap();
+    assert_ne!(redo.id, record.id);
+    assert!(f.read("claude/CLAUDE.md").is_some());
+}
+
+#[test]
+fn a_lost_key_release_clears_a_committed_group_and_is_idempotent() {
+    let f = Fixture::new();
+    f.profile("pair", "'claude','codex'", "instructions='main'");
+    let id = f.apply_group("pair");
+    f.lose_key();
+    // The legacy release fails closed on group state.
+    assert!(matches!(
+        f.legacy_release(),
+        Err(ActivationError::RecoveryRequired)
+    ));
+    f.release().unwrap();
+    assert!(f.read("claude/CLAUDE.md").is_some());
+    assert!(f.read("codex/AGENTS.md").is_some());
+    // The states hold no MCP ownership, yet the group record is marked released and
+    // is no longer undoable.
     assert!(f
-        .read("claude/CLAUDE.md")
-        .unwrap()
-        .contains("shared instructions"));
+        .root
+        .join(format!("seiri/backups/{id}/group/mcp-released"))
+        .exists());
+    assert!(f.undo_group().is_err());
+    // A rerun changes nothing.
+    f.release().unwrap();
+}
+
+#[test]
+fn the_legacy_release_fails_closed_on_a_pending_group_pointer() {
+    let f = Fixture::new();
+    f.file(
+        "seiri/activation-pending.json",
+        r#"{"groupVersion":10,"id":"1-2-3"}"#,
+    );
+    f.lose_key();
+    assert!(matches!(
+        f.legacy_release(),
+        Err(ActivationError::RecoveryRequired)
+    ));
+    assert!(!f.no_pending());
 }
 
 #[test]

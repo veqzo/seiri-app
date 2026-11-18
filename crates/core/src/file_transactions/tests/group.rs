@@ -492,3 +492,146 @@ fn both_completion_markers_are_refused() {
     assert_eq!(state(&f), before);
     assert!(exists(&f, POINTER));
 }
+
+fn reverse(sources: Vec<UndoSource>) -> Result<Vec<Vec<FileChange>>, TransactionError> {
+    Ok(sources
+        .into_iter()
+        .map(|source| {
+            source
+                .changes
+                .into_iter()
+                .map(|mut change| FileChange {
+                    target: change.target.clone(),
+                    expected: change.replacement.take(),
+                    replacement: change.expected.take(),
+                })
+                .collect()
+        })
+        .collect())
+}
+fn undo(f: &Fixture, vault: &Arc<KeyVault>) -> Result<TransactionRecord, TransactionError> {
+    let stores = vec![
+        claude(f, vault),
+        codex(f, vault),
+        antigravity_store(f, vault),
+    ];
+    undo_group(ID, stores, "9-9-9".into(), reverse)
+}
+fn release(f: &Fixture, vault: &Arc<KeyVault>) -> Result<(), TransactionError> {
+    release_group_pending(vec![
+        claude(f, vault),
+        codex(f, vault),
+        antigravity_store(f, vault),
+    ])
+}
+fn lose_key(vault: &Arc<KeyVault>) {
+    *vault.0.lock().unwrap() = None;
+}
+
+#[test]
+fn group_undo_restores_every_participant_as_a_new_group_record() {
+    let (f, vault) = setup();
+    apply_group(ID.into(), members(&f, &vault, true)).unwrap();
+    let record = undo(&f, &vault).unwrap();
+    assert_eq!(record.id, "9-9-9");
+    assert!(!exists(&f, CLAUDE));
+    assert!(!exists(&f, CODEX));
+    assert!(!exists(&f, ANTI));
+    assert_eq!(f.bytes(CODEX_CONFIG), b"old = 1");
+    assert_eq!(f.bytes(ANTI_CONFIG), b"{}");
+    assert!(!exists(&f, POINTER));
+    let new_group = f.0.join("seiri/backups/9-9-9/group");
+    assert!(new_group.join("completed").exists());
+    // The undone record stays in place and is not changed.
+    assert!(group_dir(&f).join("completed").exists());
+}
+
+#[test]
+fn group_undo_with_drift_in_any_participant_changes_nothing() {
+    for path in [CLAUDE, CODEX, CODEX_CONFIG, ANTI_CONFIG] {
+        let (f, vault) = setup();
+        apply_group(ID.into(), members(&f, &vault, true)).unwrap();
+        f.file(path, b"edited");
+        let before = state(&f);
+        assert_eq!(
+            undo(&f, &vault).err(),
+            Some(TransactionError::Conflict),
+            "{path}"
+        );
+        assert_eq!(state(&f), before, "{path}");
+        assert!(!exists(&f, POINTER), "{path}");
+        assert!(!f.0.join("seiri/backups/9-9-9").exists(), "{path}");
+    }
+}
+
+#[test]
+fn group_undo_refuses_pending_unfinished_and_unknown_records() {
+    let (f, vault) = setup();
+    crash_after(&f, &vault, GroupStep::Mutation(1));
+    assert_eq!(
+        undo(&f, &vault).err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    recover(&f, &vault, true).unwrap();
+    // Rolled back: not undoable.
+    assert_eq!(undo(&f, &vault).err(), Some(TransactionError::Conflict));
+    let stores = vec![
+        claude(&f, &vault),
+        codex(&f, &vault),
+        antigravity_store(&f, &vault),
+    ];
+    assert!(undo_group("no-such", stores, "9-9-9".into(), reverse).is_err());
+}
+
+#[test]
+fn a_lost_key_release_rolls_back_only_plaintext_entries_of_an_incomplete_group() {
+    let (f, vault) = setup();
+    crash_after(&f, &vault, GroupStep::Mutation(4));
+    let config = f.bytes(CODEX_CONFIG);
+    lose_key(&vault);
+    // Not a lost key: the release refuses.
+    let other = Arc::new(KeyVault::default());
+    *other.0.lock().unwrap() = Some([9; 32]);
+    assert_eq!(release(&f, &other).err(), Some(TransactionError::Conflict));
+    assert!(exists(&f, POINTER));
+    release(&f, &vault).unwrap();
+    assert!(!exists(&f, POINTER));
+    assert!(!exists(&f, CLAUDE));
+    assert!(!exists(&f, CODEX));
+    assert!(!exists(&f, ANTI));
+    // Encrypted entries are never read or changed.
+    assert_eq!(f.bytes(CODEX_CONFIG), config);
+    assert!(group_dir(&f).join("mcp-released").exists());
+    assert!(group_dir(&f).join("rolled-back").exists());
+    // Idempotent on rerun, and the group is not undoable.
+    release(&f, &vault).unwrap();
+    assert_eq!(undo(&f, &vault).err(), Some(TransactionError::Conflict));
+}
+
+#[test]
+fn a_lost_key_release_keeps_the_after_sides_of_a_completed_pending_group() {
+    let (f, vault) = setup();
+    crash_after(&f, &vault, GroupStep::Completed);
+    lose_key(&vault);
+    release(&f, &vault).unwrap();
+    assert!(!exists(&f, POINTER));
+    assert_eq!(f.bytes(CLAUDE), b"claude-new");
+    assert_eq!(f.bytes(CODEX), b"codex-new");
+    assert_eq!(f.bytes(CODEX_CONFIG), b"new = 2");
+    release(&f, &vault).unwrap();
+}
+
+#[test]
+fn a_group_release_changes_nothing_when_a_plaintext_target_drifted() {
+    let (f, vault) = setup();
+    crash_after(&f, &vault, GroupStep::Mutation(4));
+    f.file(CLAUDE, b"edited");
+    lose_key(&vault);
+    assert_eq!(
+        release(&f, &vault).err(),
+        Some(TransactionError::RecoveryRequired)
+    );
+    assert!(exists(&f, POINTER));
+    assert_eq!(f.bytes(CLAUDE), b"edited");
+    assert!(exists(&f, CODEX));
+}

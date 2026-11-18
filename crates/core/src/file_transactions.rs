@@ -1147,6 +1147,7 @@ mod fs_ops;
 mod group;
 use group::Capture;
 pub use group::{apply_group, recover_group, GroupMember, SkillFinalize};
+pub(crate) use group::{release_group_pending, undo_group, UndoSource};
 mod links;
 mod mcp_config;
 mod project;

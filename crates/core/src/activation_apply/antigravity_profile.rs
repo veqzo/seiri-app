@@ -52,8 +52,7 @@ pub fn antigravity_status_with_vault(
     let state = antigravity_state::parse(bytes.as_deref())?;
     if let Some(state) = state {
         if Some(state.antigravity_identity) != store.scope_identity()
-            || store
-                .committed_archive(&state.transaction)?
+            || super::committed(&store, &state.transaction)?
                 .antigravity_state_after()?
                 .as_ref()
                 != bytes.as_ref()

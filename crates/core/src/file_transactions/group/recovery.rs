@@ -1,6 +1,9 @@
 //! Recovery of a pending group (ADR 0037). It runs under the shared lock, validates the
 //! journal against the freshly opened trusted scopes and never overwrites drift.
-use super::*;
+use super::{
+    participant::{open_group, participant_scope, select},
+    *,
+};
 
 fn required<E>(_: E) -> TransactionError {
     TransactionError::RecoveryRequired
@@ -23,42 +26,14 @@ pub fn recover_group(stores: Vec<FileTransactions>) -> Result<Recovery, Transact
     let Some(pointer) = read_pointer(&lead.seiri)? else {
         return Ok(Recovery::NothingPending);
     };
-    let gdir = safe_fs::open_dir(
-        &lead.seiri,
-        &Path::new("backups").join(&pointer.id).join(GROUP),
-    )
-    .map_err(required)?;
-    let bytes = safe_fs::read(&gdir, Path::new("manifest.json"), MAX_MANIFEST).map_err(required)?;
-    let manifest: GroupManifest = serde_json::from_slice(&bytes).map_err(required)?;
-    if manifest.group_version != GROUP_VERSION
-        || manifest.id != pointer.id
-        || manifest.seiri != seiri
-    {
-        return Err(TransactionError::RecoveryRequired);
-    }
-    // Agents are sorted, so the journal's participants must select strictly rising scopes.
-    let mut selected = Vec::new();
-    for participant in &manifest.participants {
-        selected.push(
-            agents
-                .iter()
-                .position(|agent| *agent == participant.agent)
-                .ok_or(TransactionError::RecoveryRequired)?,
-        );
-    }
-    if selected.len() < 2 || !selected.windows(2).all(|pair| pair[0] < pair[1]) {
-        return Err(TransactionError::RecoveryRequired);
-    }
+    let (gdir, manifest, _) = open_group(lead, &pointer.id)?;
+    let selected = select(&stores, &agents, &manifest, seiri)?;
     let stores: Vec<&FileTransactions> = selected.iter().map(|index| &stores[*index]).collect();
-    let selected_agents: Vec<GroupAgent> = manifest.participants.iter().map(|p| p.agent).collect();
-    if bind_roots(&stores, &selected_agents, seiri).map_err(required)? != manifest.roots {
-        return Err(TransactionError::RecoveryRequired);
-    }
     let mut changes = Vec::new();
     let mut total = 0usize;
     for (store, participant) in stores.iter().zip(&manifest.participants) {
         changes.push(
-            load_participant(&gdir, store, participant, &manifest.id, &mut total)
+            load_participant(&gdir, store, participant, &manifest.id, &mut total, false)
                 .map_err(|_| TransactionError::RecoveryRequired)?,
         );
     }
@@ -94,56 +69,22 @@ pub fn recover_group(stores: Vec<FileTransactions>) -> Result<Recovery, Transact
 }
 
 /// Validates one participant against its scope and reads both sides of every entry,
-/// each opened under that agent's own backup context.
-fn load_participant(
+/// each opened under that agent's own backup context. `skip_encrypted` leaves the
+/// encrypted entries out, so a lost backup key never blocks the plaintext entries.
+pub(super) fn load_participant(
     gdir: &Dir,
     store: &FileTransactions,
     participant: &Participant,
     id: &str,
     total: &mut usize,
+    skip_encrypted: bool,
 ) -> Result<Vec<FileChange>, TransactionError> {
-    let agent = participant.agent;
-    if GroupAgent::of(store)? != agent
-        || participant.root != folder_identity(&store.claude).map_err(unavailable)?
-        || participant.entries.is_empty()
-        || participant.entries.len() > MAX_FILES
-    {
-        return Err(TransactionError::Invalid);
-    }
-    let manifest = participant.scope_manifest(store, id);
-    store.validate_manifest_scope(&manifest, false)?;
-    if store.antigravity_skill_identities()? != participant.antigravity_skills {
-        return Err(TransactionError::Conflict);
-    }
-    let mut paths = Vec::new();
-    for entry in &participant.entries {
-        store.admit_archive_target(&entry.target)?;
-        if is_skill_link(&entry.target) {
-            return Err(TransactionError::Invalid);
-        }
-        paths.push(entry.target.path()?);
-        for len in [entry.before, entry.after].into_iter().flatten() {
-            if len > entry.target.limit() {
-                return Err(TransactionError::Limit);
-            }
-            *total = total.checked_add(len).ok_or(TransactionError::Limit)?;
-            if *total > MAX_BYTES {
-                return Err(TransactionError::Limit);
-            }
-        }
-    }
-    validate_paths(&paths)?;
-    let archive = TransactionArchive {
-        id: id.to_owned(),
-        record: child(gdir, agent.name(), false)?,
-        manifest,
-        manifest_bytes: 0,
-        keys: store.keys.clone(),
-        state_only: false,
-        key: std::cell::OnceCell::new(),
-    };
+    let archive = participant_scope(gdir, store, participant, id, total, false)?;
     let mut changes = Vec::new();
     for (index, entry) in archive.manifest.entries.iter().enumerate() {
+        if skip_encrypted && entry.target.encrypted() {
+            continue;
+        }
         let mut change = FileChange {
             target: entry.target.clone(),
             expected: archive.side(index, true, &entry.target)?,

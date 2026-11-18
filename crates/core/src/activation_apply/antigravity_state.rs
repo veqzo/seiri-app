@@ -124,7 +124,7 @@ fn matches_record(
     bytes: &[u8],
 ) -> Result<(), ActivationError> {
     if store
-        .committed_archive(&state.transaction)?
+        .committed_or_participant(&state.transaction)?
         .antigravity_state_after()?
         .as_deref()
         != Some(bytes)
@@ -145,16 +145,25 @@ pub(super) fn release_state(
         return Ok(());
     };
     let mut state = parse(Some(&bytes))?.ok_or(ActivationError::Unavailable)?;
-    if state.mcp.is_none() {
-        return Ok(());
-    }
     let store = FileTransactions::open_detached_antigravity_state(
         seiri,
         claude,
         state.antigravity_identity,
         vault,
     )?;
+    let group = store.is_group_record(&state.transaction);
+    if state.mcp.is_none() && !group {
+        return Ok(());
+    }
     matches_record(&store, &state, &bytes)?;
+    // A group record is non-undoable once its release ran, with or without MCP
+    // ownership (ADR 0037). Its skill ownership stays with the state.
+    if group {
+        store.mark_group_released(&state.transaction)?;
+    }
+    if state.mcp.is_none() {
+        return Ok(());
+    }
     state.mcp = None;
     state.mcp_released = true;
     let id = unique_id();

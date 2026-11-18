@@ -24,6 +24,9 @@ pub fn undo_codex_with_vault(
     }
     let state_bytes = store.read(&TargetFile::CodexState)?;
     let current = codex_state::parse(state_bytes.as_deref())?.ok_or(ActivationError::Conflict)?;
+    if store.is_group_record(&current.transaction) || store.is_group_record(id) {
+        return Err(ActivationError::GroupState);
+    }
     if current
         .undo_transaction
         .as_deref()

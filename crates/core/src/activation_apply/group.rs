@@ -3,19 +3,22 @@
 //! the whole profile for every participant before any mutation, and publishes all
 //! participants through one recoverable group journal.
 use super::{
-    acknowledge, antigravity_profile, codex_profile, desired_agent_files_for, is_group_targets,
-    prepare_inner, ActivationError, ActivationView, PreparedActivation, SkillMode,
+    acknowledge, antigravity_profile, antigravity_state, codex_profile, codex_state,
+    desired_agent_files_for, is_group_targets, parse_state, prepare_inner, ActivationError,
+    ActivationView, PreparedActivation, SkillMode,
 };
 use crate::{
     backup_crypto::Vault,
     file_transactions::{
-        self, apply_group, recover_group, AntigravityRoots, CodexProfileRoots, FileTransactions,
-        GroupMember, TransactionRecord,
+        self, apply_group, recover_group, release_group_pending, undo_group, AntigravityRoots,
+        CodexProfileRoots, FileChange, FileTransactions, GroupMember, SkillRootBinding, TargetFile,
+        TransactionRecord, UndoSource,
     },
     profile_store::{unique_id, ProfileStore},
     profiles::{AgentId, Scope},
 };
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -252,14 +255,195 @@ pub fn recover_group_with_vault(
     vault: Arc<dyn Vault>,
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
+    recover_group(open_stores(seiri, roots, vault)?)
+        .map(|_| ())
+        .map_err(Into::into)
+}
+
+/// Opens the scopes of every agent a group can touch, each under the shared vault.
+fn open_stores(
+    seiri: &Path,
+    roots: GroupRoots,
+    vault: Arc<dyn Vault>,
+) -> Result<Vec<FileTransactions>, ActivationError> {
     let claude = FileTransactions::open_with_keys(seiri, &roots.claude, vault.clone())?;
     if claude.root_identity()? != roots.claude_identity {
         return Err(ActivationError::RecoveryRequired);
     }
-    let stores = vec![
+    Ok(vec![
         claude,
         FileTransactions::open_codex_profile_with_keys(roots.codex, vault.clone())?,
         FileTransactions::open_antigravity_with_keys(roots.antigravity, vault)?,
+    ])
+}
+
+/// Resolves a pending group after a lost backup key (ADR 0037). It never reads or
+/// changes a live config whose sides it cannot decrypt.
+pub(super) fn release_group_pending_with_vault(
+    seiri: &Path,
+    roots: GroupRoots,
+    vault: Arc<dyn Vault>,
+) -> Result<(), ActivationError> {
+    release_group_pending(open_stores(seiri, roots, vault)?).map_err(Into::into)
+}
+
+/// Undoes the completed group that every participant's active state names, as a new
+/// backed-up group transaction (ADR 0037). Any scope whose live target differs from the
+/// group's recorded after side blocks the undo before the first change.
+pub fn undo_group_with_vault(
+    seiri: &Path,
+    roots: GroupRoots,
+    acknowledged: bool,
+    vault: Arc<dyn Vault>,
+) -> Result<TransactionRecord, ActivationError> {
+    acknowledge(acknowledged)?;
+    let stores = open_stores(seiri, roots, vault)?;
+    let id = active_group(&stores)?;
+    let new_id = unique_id();
+    let state_id = new_id.clone();
+    undo_group(&id, stores, new_id, |sources| {
+        sources
+            .into_iter()
+            .map(|source| reverse(source, &state_id))
+            .collect()
+    })
+}
+
+/// The one group record that the active states of the scopes name. Two different groups,
+/// or none, are a conflict.
+fn active_group(stores: &[FileTransactions]) -> Result<String, ActivationError> {
+    // `open_stores` returns the scopes in the order Claude, Codex, Antigravity.
+    let [claude, codex, antigravity] = stores else {
+        return Err(ActivationError::Unavailable);
+    };
+    let found = [
+        (
+            claude,
+            parse_state(claude.read(&TargetFile::ActivationState)?.as_deref())?
+                .map(|state| state.transaction),
+        ),
+        (
+            codex,
+            codex_state::parse(codex.read(&TargetFile::CodexState)?.as_deref())?
+                .map(|state| state.transaction),
+        ),
+        (
+            antigravity,
+            antigravity_state::parse(antigravity.read(&TargetFile::AntigravityState)?.as_deref())?
+                .map(|state| state.transaction),
+        ),
     ];
-    recover_group(stores).map(|_| ()).map_err(Into::into)
+    let mut ids = BTreeSet::new();
+    for (store, id) in found {
+        if let Some(id) = id.filter(|id| store.is_group_record(id)) {
+            ids.insert(id);
+        }
+    }
+    let mut ids = ids.into_iter();
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Ok(id),
+        _ => Err(ActivationError::Conflict),
+    }
+}
+
+/// The reversed changes of one participant. Every change expects the group's after side,
+/// so the group transaction rejects any drift before it changes a target.
+///
+/// The MCP configs (Claude, Codex, Antigravity) are restored byte-level strict: the
+/// single-scope server-level merge of a changed file cannot be validated for the whole
+/// group before the first mutation, so any later edit of such a file is a conflict. The
+/// Codex and Antigravity state entries follow their single-scope undo: the restored
+/// state names the new record and keeps the previous record as the undo source.
+fn reverse(source: UndoSource<'_>, new_id: &str) -> Result<Vec<FileChange>, ActivationError> {
+    let UndoSource {
+        store,
+        scope,
+        skill_root,
+        changes,
+        ..
+    } = source;
+    let mut reversed = Vec::with_capacity(changes.len());
+    for mut change in changes {
+        let before = change.expected.take();
+        let after = change.replacement.take();
+        let replacement = match &change.target {
+            TargetFile::CodexState => codex_previous(before.as_deref(), scope, skill_root, new_id)?,
+            TargetFile::AntigravityState => {
+                antigravity_previous(store, before.as_deref(), after.as_deref(), scope, new_id)?
+            }
+            _ => before,
+        };
+        reversed.push(FileChange {
+            target: change.target.clone(),
+            expected: after,
+            replacement,
+        });
+    }
+    Ok(reversed)
+}
+
+fn codex_previous(
+    before: Option<&[u8]>,
+    scope: Option<(u64, u64)>,
+    skill_root: Option<SkillRootBinding>,
+    new_id: &str,
+) -> Result<Option<Vec<u8>>, ActivationError> {
+    let Some(mut previous) = codex_state::parse(before)? else {
+        return Ok(None);
+    };
+    if previous.undo_transaction.is_none() {
+        previous.undo_transaction = Some(previous.transaction.clone());
+    }
+    previous.transaction = new_id.to_owned();
+    previous.codex_identity = scope.ok_or(ActivationError::Unavailable)?;
+    previous.skill_root = skill_root.ok_or(ActivationError::Unavailable)?;
+    serde_json::to_vec(&previous)
+        .map(Some)
+        .map_err(|_| ActivationError::Unavailable)
+}
+
+fn antigravity_previous(
+    store: &FileTransactions,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    scope: Option<(u64, u64)>,
+    new_id: &str,
+) -> Result<Option<Vec<u8>>, ActivationError> {
+    let current = antigravity_state::parse(after)?.ok_or(ActivationError::Conflict)?;
+    let mut previous = antigravity_state::parse(before)?;
+    // Like the single-scope undo: the restored state may only own skill folders that
+    // still have their recorded identity; otherwise nothing is written.
+    if let Some(state) = &previous {
+        store
+            .bind_antigravity_skills(&state.skills)
+            .map_err(|_| ActivationError::Conflict)?;
+    }
+    if previous.is_none() && !current.skills.is_empty() {
+        previous = Some(antigravity_state::State {
+            version: 1,
+            directory_only: true,
+            skills: current.skills.clone(),
+            agent: antigravity_state::Agent::Antigravity,
+            profile: current.profile.clone(),
+            transaction: new_id.to_owned(),
+            undo_transaction: None,
+            mcp_released: current.mcp_released,
+            antigravity_identity: current.antigravity_identity,
+            files: Vec::new(),
+            mcp: None,
+        });
+    }
+    let Some(mut previous) = previous else {
+        return Ok(None);
+    };
+    // `skills` is a name-keyed map, so merging cannot create duplicate entries.
+    previous.skills.extend(current.skills.clone());
+    if previous.undo_transaction.is_none() {
+        previous.undo_transaction = Some(previous.transaction.clone());
+    }
+    previous.transaction = new_id.to_owned();
+    previous.antigravity_identity = scope.ok_or(ActivationError::Unavailable)?;
+    serde_json::to_vec(&previous)
+        .map(Some)
+        .map_err(|_| ActivationError::Unavailable)
 }

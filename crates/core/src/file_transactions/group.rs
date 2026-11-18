@@ -4,8 +4,13 @@
 //! pointer, the ordering and the completion marker.
 use super::*;
 
+mod participant;
 mod recovery;
+mod release;
+mod undo;
 pub use recovery::recover_group;
+pub(crate) use release::release_group_pending;
+pub(crate) use undo::{undo_group, UndoSource};
 
 pub(super) const GROUP: &str = "group";
 pub(super) const GROUP_VERSION: u8 = 10;
@@ -19,7 +24,7 @@ pub type SkillFinalize = Box<
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum GroupAgent {
+pub(crate) enum GroupAgent {
     Claude,
     Codex,
     Antigravity,
@@ -334,18 +339,29 @@ pub fn apply_group(
 pub(super) fn apply_group_with(
     id: String,
     members: Vec<GroupMember>,
-    mut observe: impl FnMut(GroupStep) -> Result<(), TransactionError>,
+    observe: impl FnMut(GroupStep) -> Result<(), TransactionError>,
 ) -> Result<TransactionRecord, TransactionError> {
     let keyed = members
         .into_iter()
         .map(|member| Ok((GroupAgent::of(&member.store)?, member)))
         .collect::<Result<Vec<_>, TransactionError>>()?;
-    let (agents, mut members) = ordered(keyed)?;
+    let (agents, members) = ordered(keyed)?;
     let _lock = members[0].store.lock()?;
+    apply_group_locked(id, &agents, members, observe)
+}
+
+/// The publication and mutation of a group while the caller holds the shared lock.
+/// `members` are sorted by agent, `agents` names them in the same order.
+pub(super) fn apply_group_locked(
+    id: String,
+    agents: &[GroupAgent],
+    mut members: Vec<GroupMember>,
+    mut observe: impl FnMut(GroupStep) -> Result<(), TransactionError>,
+) -> Result<TransactionRecord, TransactionError> {
     let stores: Vec<&FileTransactions> = members.iter().map(|m| &m.store).collect();
     let seiri = same_seiri(&stores)?;
     same_vault(&stores)?;
-    let roots = bind_roots(&stores, &agents, seiri)?;
+    let roots = bind_roots(&stores, agents, seiri)?;
     // A new group is refused while any scope, or an unreadable state, is pending.
     match members[0].store.seiri.symlink_metadata(PENDING) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -363,7 +379,7 @@ pub(super) fn apply_group_with(
         discard(&members, &created);
         return Err(error);
     }
-    let published = publish_archive(&id, seiri, roots, &agents, &members);
+    let published = publish_archive(&id, seiri, roots, agents, &members);
     let gdir = match published {
         Ok(gdir) => gdir,
         Err(error) => {

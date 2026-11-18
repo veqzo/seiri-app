@@ -44,7 +44,8 @@ pub use codex_profile::{prepare_codex_with_vault, CodexDraft, CodexPlan};
 pub use codex_state::{recover_codex_with_vault, release_codex_mcp_with_vault};
 pub use codex_undo::undo_codex_with_vault;
 pub use group::{
-    prepare_group_with_vault, recover_group_with_vault, GroupDraft, GroupPlan, GroupRoots,
+    prepare_group_with_vault, recover_group_with_vault, undo_group_with_vault, GroupDraft,
+    GroupPlan, GroupRoots,
 };
 pub use project::{
     active_profile, pending_scope, prepare_project, prepare_project_with_vault, release_project,
@@ -122,7 +123,7 @@ impl std::fmt::Display for ActivationError {
             Self::ProjectMcpAmbiguous => "More than one project entry in ~/.claude.json matches this project folder. Remove the duplicates in Claude Code, then refresh the preview.",
             Self::Secret => "Content that Seiri would copy into the project looks like a private key or an access token. Remove the secret from the library item before retrying.",
             Self::AntigravityUnsupported => "Antigravity activation supports a global profile that targets only Antigravity, without tool rules, settings, subagents or commands. Change the profile, then refresh the preview.",
-            Self::GroupState => "The active setup of this agent came from a mixed-target activation. Replacing or undoing it is not available yet; the files and the group backup stay unchanged.",
+            Self::GroupState => "The active setup of this agent came from a mixed-target activation. A new activation can replace it, but undoing one agent alone is not available. Undo the whole group instead; the files and the group backup stay unchanged.",
             Self::AntigravityMcpFile => "Antigravity mcp_config.json cannot be changed safely. It must be a plain file with a strict JSON object, unique keys, an object mcpServers and at most 1 MiB. Fix the file, then refresh the preview.",
         })
     }
@@ -707,6 +708,9 @@ pub fn undo_with_vault(
     if state.transaction != id {
         return Err(ActivationError::Conflict);
     }
+    if transactions.is_group_record(id) {
+        return Err(ActivationError::GroupState);
+    }
     transactions.undo(id).map_err(Into::into)
 }
 pub fn recover(seiri: &Path, claude: &Path, acknowledged: bool) -> Result<(), ActivationError> {
@@ -1254,12 +1258,10 @@ fn charge(reads: &mut usize, bytes: usize) -> Result<(), ActivationError> {
     }
 }
 
-/// A completed single-scope record. A group record is named as such, not as unavailable.
+/// A completed single-scope record, or this scope's part of a completed group record
+/// (ADR 0037), so a new activation can replace a setup that came from a group.
 fn committed(store: &FileTransactions, id: &str) -> Result<TransactionArchive, ActivationError> {
-    match store.committed_archive(id) {
-        Err(_) if store.is_group_record(id) => Err(ActivationError::GroupState),
-        other => other.map_err(Into::into),
-    }
+    store.committed_or_participant(id).map_err(Into::into)
 }
 
 struct Archives<'a> {

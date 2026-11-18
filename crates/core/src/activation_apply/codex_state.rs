@@ -41,6 +41,10 @@ pub fn release_codex_mcp_with_vault(
     }
     let bytes = store.read(&TargetFile::CodexState)?;
     let mut state = parse(bytes.as_deref())?.ok_or(ActivationError::Conflict)?;
+    // The drift release of a single scope cannot clear the ownership of a group record.
+    if store.is_group_record(&state.transaction) {
+        return Err(ActivationError::RecoveryRequired);
+    }
     if Some(state.codex_identity) != store.scope_identity()
         || Some(state.skill_root) != store.skill_root_binding()
         || store
@@ -203,9 +207,6 @@ pub(super) fn release_state(
         Err(_) => return Err(ActivationError::Unavailable),
     };
     let mut state = parse(Some(&bytes))?.ok_or(ActivationError::Unavailable)?;
-    if state.mcp.is_none() {
-        return Ok(());
-    }
     let store = FileTransactions::open_detached_codex_state(
         seiri,
         claude,
@@ -213,13 +214,25 @@ pub(super) fn release_state(
         state.skill_root,
         vault,
     )?;
+    let group = store.is_group_record(&state.transaction);
+    if state.mcp.is_none() && !group {
+        return Ok(());
+    }
     if store
-        .committed_archive(&state.transaction)?
+        .committed_or_participant(&state.transaction)?
         .codex_state_after()?
         .as_deref()
         != Some(bytes.as_slice())
     {
         return Err(ActivationError::Conflict);
+    }
+    // A group record is non-undoable once its release ran, with or without MCP
+    // ownership (ADR 0037). Marking again changes nothing.
+    if group {
+        store.mark_group_released(&state.transaction)?;
+    }
+    if state.mcp.is_none() {
+        return Ok(());
     }
     state.mcp = None;
     state.mcp_released = true;
@@ -268,7 +281,7 @@ pub(super) fn verify_released(
         vault,
     )?;
     if store
-        .committed_archive(&state.transaction)?
+        .committed_or_participant(&state.transaction)?
         .codex_state_after()?
         .as_deref()
         != Some(bytes.as_slice())

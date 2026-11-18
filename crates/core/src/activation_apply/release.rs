@@ -1,7 +1,11 @@
 //! Release of MCP ownership after a lost or unusable backup key (ADR 0026).
 //! The release never reads, decrypts or changes `~/.claude.json`. It covers the global
 //! state and every project state ([ADR 0027]).
-use super::{acknowledge, parse_state, ActivationError};
+use super::{
+    acknowledge,
+    group::{release_group_pending_with_vault, GroupRoots},
+    parse_state, ActivationError,
+};
 use crate::{
     backup_crypto::Vault,
     file_transactions::{
@@ -30,6 +34,9 @@ pub fn release_mcp_with_vault(
 ) -> Result<(), ActivationError> {
     acknowledge(acknowledged)?;
     let transactions = FileTransactions::open_with_keys(seiri, claude, vault.clone())?;
+    // The legacy release cannot release a group: it fails closed on a group pointer
+    // and on a state that a group record backs (ADR 0037).
+    refuse_group(&transactions)?;
     transactions.refuse_antigravity_state()?;
     // The legacy release does not know how to clear Codex ownership.
     transactions.refuse_codex_state()?;
@@ -76,7 +83,10 @@ pub fn release_mcp_coordinated_with_vault(
             .ok_or(ActivationError::Unavailable)?
             .to_owned(),
     );
-    if transactions.has_antigravity_pending()? {
+    if transactions.pending_group()?.is_some() {
+        let roots = GroupRoots::capture(seiri, claude, codex, agents, antigravity, home)?;
+        release_group_pending_with_vault(seiri, roots, vault.clone())?;
+    } else if transactions.has_antigravity_pending()? {
         let identity = transactions
             .pending_antigravity_identity()?
             .ok_or(ActivationError::RecoveryRequired)?;
@@ -135,6 +145,21 @@ pub fn release_mcp_coordinated_with_vault(
         .map_err(Into::into)
 }
 
+/// The legacy release does not know groups: any group pointer, or a global state that a
+/// group record backs, blocks it.
+fn refuse_group(transactions: &FileTransactions) -> Result<(), ActivationError> {
+    if transactions.pending_group()?.is_some() {
+        return Err(ActivationError::RecoveryRequired);
+    }
+    let bytes = transactions.read(&TargetFile::ActivationState)?;
+    if parse_state(bytes.as_deref())?
+        .is_some_and(|state| transactions.is_group_record(&state.transaction))
+    {
+        return Err(ActivationError::RecoveryRequired);
+    }
+    Ok(())
+}
+
 fn release_claude_scopes(
     transactions: &FileTransactions,
     projects: &ProjectStore,
@@ -177,12 +202,21 @@ fn release_scope(transactions: &FileTransactions) -> Result<(), ActivationError>
     let Some(mut state) = parse_state(bytes.as_deref())? else {
         return Ok(());
     };
-    if state.mcp.take().is_none() {
+    let group = transactions.is_group_record(&state.transaction);
+    if state.mcp.is_none() && !group {
         return Ok(());
     }
-    let old = transactions.committed_archive(&state.transaction)?;
+    let old = transactions.committed_or_participant(&state.transaction)?;
     if old.state_after()? != bytes {
         return Err(ActivationError::Conflict);
+    }
+    // A group record is non-undoable once its release ran, with or without MCP
+    // ownership (ADR 0037). Marking again changes nothing.
+    if group {
+        transactions.mark_group_released(&state.transaction)?;
+    }
+    if state.mcp.take().is_none() {
+        return Ok(());
     }
     // Each managed file keeps its bytes; the new record holds them as the
     // written side, so the next plan can still verify and undo the file.

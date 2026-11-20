@@ -581,6 +581,26 @@ impl FileTransactions {
         self.read_link_at(&skills, name)
     }
 
+    /// True only for a real, empty directory at `<skills>/<name>`.
+    pub(crate) fn codex_skill_dir_is_empty(&self, name: &str) -> bool {
+        let Ok(Some(skills)) = self.codex_skills_root() else {
+            return false;
+        };
+        if validate_name(name).is_err() {
+            return false;
+        }
+        let Ok(metadata) = skills.symlink_metadata(name) else {
+            return false;
+        };
+        if !metadata.is_dir() {
+            return false;
+        }
+        skills
+            .open_dir_nofollow(name)
+            .and_then(|dir| dir.entries())
+            .is_ok_and(|mut entries| entries.next().is_none())
+    }
+
     pub(super) fn write_codex_link(
         &self,
         name: &str,

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-apply-group-activation"
+description = "Enables the apply_group_activation command without any pre-configured scope."
+commands.allow = ["apply_group_activation"]
+
+[[permission]]
+identifier = "deny-apply-group-activation"
+description = "Denies the apply_group_activation command without any pre-configured scope."
+commands.deny = ["apply_group_activation"]

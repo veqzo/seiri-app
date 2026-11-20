@@ -605,3 +605,34 @@ fn foreign_skill_and_stale_instruction_block_without_overwriting() {
         b"outside edit"
     );
 }
+
+#[test]
+fn codex_copy_skill_switch_and_undo_reapply() {
+    let f = Fixture::new();
+    f.profile("a", "skills=['alpha']");
+    f.profile("b", "skills=['beta']");
+    f.file("seiri/library/skills/alpha/SKILL.md", "# Alpha");
+    f.file("seiri/library/skills/alpha/support.txt", "support");
+    f.file("seiri/library/skills/beta/SKILL.md", "# Beta");
+    let read = || {
+        [
+            fs::read(f.root.join("agents/skills/alpha/SKILL.md")).unwrap(),
+            fs::read(f.root.join("agents/skills/alpha/support.txt")).unwrap(),
+        ]
+    };
+    f.apply("a");
+    let before = read();
+    f.apply("b");
+    f.apply("a");
+    assert_eq!(before, read());
+    let g = Fixture::new();
+    g.profile("a", "skills=['alpha']");
+    g.file("seiri/library/skills/alpha/SKILL.md", "# Alpha");
+    let id = g.apply("a");
+    undo_codex_with_vault(g.roots(), &id, true, g.vault.clone()).unwrap();
+    g.apply("a");
+    assert_eq!(
+        fs::read(g.root.join("agents/skills/alpha/SKILL.md")).unwrap(),
+        b"# Alpha"
+    );
+}

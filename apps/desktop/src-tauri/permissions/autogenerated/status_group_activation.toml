@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-status-group-activation"
+description = "Enables the status_group_activation command without any pre-configured scope."
+commands.allow = ["status_group_activation"]
+
+[[permission]]
+identifier = "deny-status-group-activation"
+description = "Denies the status_group_activation command without any pre-configured scope."
+commands.deny = ["status_group_activation"]

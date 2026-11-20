@@ -351,7 +351,12 @@ fn plan_links(
             .keys()
             .any(|path| path.starts_with(&format!("{link_key}/")));
         let existing = store.read(&target);
-        if !managed_link && !managed_files && !matches!(existing, Ok(None)) {
+        let empty_copy_target = mode == SkillMode::Copy
+            && !managed_link
+            && !managed_files
+            && existing.is_err()
+            && store.codex_skill_dir_is_empty(&name);
+        if !managed_link && !managed_files && !empty_copy_target && !matches!(existing, Ok(None)) {
             return Err(ActivationError::Conflict);
         }
         if !managed_link && (managed_files || mode == SkillMode::Copy) {

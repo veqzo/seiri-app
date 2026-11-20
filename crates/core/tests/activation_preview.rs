@@ -180,9 +180,10 @@ fn existing_unsafe_skill_and_non_directory_parent_are_not_missing_targets() {
     f.file("seiri/library/commands/check.md", "check");
     fs::create_dir_all(f.0.join("claude/skills/sample")).unwrap();
     f.file("claude/commands", "not a directory");
-    for row in f.plan().unwrap().rows {
-        assert_eq!(row.reason, Some(Reason::TargetUnavailable));
-    }
+    let rows = f.plan().unwrap().rows;
+    // An empty real skill directory counts as absent; the non-directory parent still blocks.
+    assert_eq!(rows[0].reason, None);
+    assert_eq!(rows[1].reason, Some(Reason::TargetUnavailable));
     f.file("claude/skills/sample/SKILL.md", "# sample");
     f.file("claude/skills/sample/.env", "synthetic forbidden value");
     assert_eq!(

@@ -467,3 +467,124 @@ fn unsafe_settings_keys_and_files_block_with_their_own_message() {
         assert_eq!(f.bytes("claude/settings.json"), bad.as_bytes());
     }
 }
+
+#[test]
+fn regression_claude_skill_copy_switch_a_b_a() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.0.join("claude/skills")).unwrap();
+    f.profile("a", "skills=['alpha']");
+    f.profile("b", "skills=['beta']");
+    f.file("seiri/library/skills/alpha/SKILL.md", "# Alpha");
+    f.file("seiri/library/skills/beta/SKILL.md", "# Beta");
+    f.file("seiri/library/skills/alpha/support.txt", "support\r\n");
+    f.apply("a");
+    let before = [
+        f.bytes("claude/skills/alpha/SKILL.md"),
+        f.bytes("claude/skills/alpha/support.txt"),
+    ];
+    f.apply("b");
+    assert!(f.0.join("claude/skills/alpha").is_dir());
+    assert_eq!(
+        fs::read_dir(f.0.join("claude/skills/alpha"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let preview = seiri_core::activation::preview(
+        &ProfileStore::new(f.0.join("seiri")),
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        "a",
+    )
+    .unwrap();
+    assert_eq!(
+        preview.rows[0].status,
+        seiri_core::activation::Status::Create
+    );
+    f.apply("a");
+    assert_eq!(
+        before,
+        [
+            f.bytes("claude/skills/alpha/SKILL.md"),
+            f.bytes("claude/skills/alpha/support.txt")
+        ]
+    );
+}
+
+#[test]
+fn claude_skill_copy_undo_then_reapply() {
+    let f = Fixture::new();
+    f.profile("a", "skills=['alpha']");
+    f.file("seiri/library/skills/alpha/SKILL.md", "# Alpha");
+    f.file("seiri/library/skills/alpha/support.txt", "support");
+    let id = f.apply("a");
+    let before = [
+        f.bytes("claude/skills/alpha/SKILL.md"),
+        f.bytes("claude/skills/alpha/support.txt"),
+    ];
+    f.undo(&id).unwrap();
+    assert_eq!(
+        fs::read_dir(f.0.join("claude/skills/alpha"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let preview = seiri_core::activation::preview(
+        &ProfileStore::new(f.0.join("seiri")),
+        &f.0.join("seiri"),
+        &f.0.join("claude"),
+        "a",
+    )
+    .unwrap();
+    assert_eq!(
+        preview.rows[0].status,
+        seiri_core::activation::Status::Create
+    );
+    f.apply("a");
+    assert_eq!(
+        before,
+        [
+            f.bytes("claude/skills/alpha/SKILL.md"),
+            f.bytes("claude/skills/alpha/support.txt")
+        ]
+    );
+}
+
+#[test]
+fn claude_invalid_skill_targets_still_block() {
+    use seiri_core::activation::{self, Reason, Status};
+    for case in ["nonempty", "file", "link"] {
+        let f = Fixture::new();
+        f.profile("a", "skills=['alpha']");
+        f.file("seiri/library/skills/alpha/SKILL.md", "# Alpha");
+        let target = f.0.join("claude/skills/alpha");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        match case {
+            "nonempty" => f.file("claude/skills/alpha/foreign", "foreign"),
+            "file" => fs::write(&target, "foreign").unwrap(),
+            _ => {
+                let outside = f.0.join("outside");
+                fs::create_dir(&outside).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside, &target).unwrap();
+                #[cfg(windows)]
+                if std::os::windows::fs::symlink_dir(&outside, &target).is_err() {
+                    continue;
+                }
+            }
+        }
+        let preview = activation::preview(
+            &ProfileStore::new(f.0.join("seiri")),
+            &f.0.join("seiri"),
+            &f.0.join("claude"),
+            "a",
+        )
+        .unwrap();
+        assert_eq!(preview.rows[0].status, Status::Blocked, "{case}");
+        assert_eq!(
+            preview.rows[0].reason,
+            Some(Reason::TargetUnavailable),
+            "{case}"
+        );
+    }
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-recover-group-activation"
+description = "Enables the recover_group_activation command without any pre-configured scope."
+commands.allow = ["recover_group_activation"]
+
+[[permission]]
+identifier = "deny-recover-group-activation"
+description = "Denies the recover_group_activation command without any pre-configured scope."
+commands.deny = ["recover_group_activation"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undo-group-activation"
+description = "Enables the undo_group_activation command without any pre-configured scope."
+commands.allow = ["undo_group_activation"]
+
+[[permission]]
+identifier = "deny-undo-group-activation"
+description = "Denies the undo_group_activation command without any pre-configured scope."
+commands.deny = ["undo_group_activation"]

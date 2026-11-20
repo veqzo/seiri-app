@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-status-antigravity-activation"
+description = "Enables the status_antigravity_activation command without any pre-configured scope."
+commands.allow = ["status_antigravity_activation"]
+
+[[permission]]
+identifier = "deny-status-antigravity-activation"
+description = "Denies the status_antigravity_activation command without any pre-configured scope."
+commands.deny = ["status_antigravity_activation"]

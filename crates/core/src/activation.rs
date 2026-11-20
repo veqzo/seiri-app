@@ -126,6 +126,7 @@ pub fn preview(
                 &source,
                 snapshot.as_ref().unwrap_or(&target),
                 &mut budget,
+                snapshot.is_none(),
             )?;
             if snapshot.is_some() {
                 row.target = format!("~/.claude/{relative}/ (link)");
@@ -144,6 +145,7 @@ pub fn preview(
                 &source,
                 &target,
                 &mut budget,
+                false,
             )?,
         )?;
     }
@@ -224,6 +226,7 @@ fn compare(
     source: &io::Result<Dir>,
     target: &io::Result<Dir>,
     budget: &mut Budget,
+    empty_target_is_missing: bool,
 ) -> Result<PreviewRow, PreviewError> {
     let mut row = PreviewRow {
         kind: kind.as_str(),
@@ -253,7 +256,13 @@ fn compare(
             }
         }
     }
-    match snapshot(target, Path::new(target_path), kind, budget) {
+    match snapshot_inner(
+        target,
+        Path::new(target_path),
+        kind,
+        budget,
+        empty_target_is_missing,
+    ) {
         Ok(files) => {
             if kind == Kind::Instructions && has_sections(&files) {
                 row.reason = Some(Reason::InstructionSections);
@@ -289,6 +298,16 @@ pub(crate) fn snapshot(
     path: &Path,
     kind: Kind,
     budget: &mut Budget,
+) -> Result<Vec<StagedEntry>, LibraryError> {
+    snapshot_inner(root, path, kind, budget, false)
+}
+
+fn snapshot_inner(
+    root: &io::Result<Dir>,
+    path: &Path,
+    kind: Kind,
+    budget: &mut Budget,
+    empty_target_is_missing: bool,
 ) -> Result<Vec<StagedEntry>, LibraryError> {
     // Apply the pre-open guard to bundle roots as well as individual file reads.
     if path.components().any(|part| match part {
@@ -327,6 +346,9 @@ pub(crate) fn snapshot(
                 error
             }
         })?;
+        if empty_target_is_missing && count == 0 {
+            return Err(LibraryError::Missing);
+        }
         // Validate the already budgeted descriptor, with no second content read.
         let descriptor = files
             .iter()

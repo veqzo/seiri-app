@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undo-antigravity-activation"
+description = "Enables the undo_antigravity_activation command without any pre-configured scope."
+commands.allow = ["undo_antigravity_activation"]
+
+[[permission]]
+identifier = "deny-undo-antigravity-activation"
+description = "Denies the undo_antigravity_activation command without any pre-configured scope."
+commands.deny = ["undo_antigravity_activation"]

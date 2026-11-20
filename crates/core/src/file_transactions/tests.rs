@@ -708,13 +708,40 @@ fn links_are_created_replaced_removed_and_undone() {
     assert_eq!(linked(&store), None);
 }
 
+#[cfg(unix)]
+fn alternate_root_spelling(path: &Path) -> PathBuf {
+    path.join(".")
+}
+
+/// The fixture root is canonical, so on Windows it already has the verbatim prefix.
+#[cfg(windows)]
+fn alternate_root_spelling(path: &Path) -> PathBuf {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => PathBuf::from(format!(r"\\?\{text}")),
+    }
+}
+
+#[test]
+fn links_root_with_parent_component_is_refused() {
+    let f = Fixture::new();
+    assert!(matches!(
+        FileTransactions::open(&f.0.join("seiri/../seiri"), &f.0.join("claude/../claude")),
+        Err(TransactionError::Unavailable)
+    ));
+}
+
 #[test]
 fn links_round_trip_when_the_root_is_spelled_differently() {
     let f = Fixture::new();
     let plain_store = f.store();
     let (a, b) = (snapshot(&plain_store), snapshot(&plain_store));
-    let odd =
-        FileTransactions::open(&f.0.join("seiri/../seiri"), &f.0.join("claude/../claude")).unwrap();
+    let odd = FileTransactions::open(
+        &alternate_root_spelling(&f.0.join("seiri")),
+        &alternate_root_spelling(&f.0.join("claude")),
+    )
+    .unwrap();
     assert_eq!(odd.active, plain_store.active);
     assert_eq!(odd.claude_skills, plain_store.claude_skills);
     odd.apply(vec![link("demo", None, Some(&a))]).unwrap();

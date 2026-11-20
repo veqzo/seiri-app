@@ -570,6 +570,22 @@ fn plan_files(
                 &target,
             )?;
             if expected.is_none() || current != expected {
+                if transactions.is_global_claude_file(&target) {
+                    if wanted.is_none() {
+                        let baseline = &file.baseline;
+                        let replacement =
+                            archives.side(&baseline.record, baseline.index, true, &target)?;
+                        if current == replacement {
+                            changes.push(FileChange {
+                                target,
+                                expected: current,
+                                replacement,
+                            });
+                            continue;
+                        }
+                    }
+                    return Err(ActivationError::ManagedFileChanged);
+                }
                 return Err(ActivationError::Conflict);
             }
         }

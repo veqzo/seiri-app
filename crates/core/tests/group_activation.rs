@@ -687,3 +687,38 @@ fn cached_group_plans_are_single_use_and_invalidated() {
     cache.invalidate();
     assert!(cache.take_group(&token).is_err());
 }
+
+#[test]
+fn group_preview_drops_deleted_claude_managed_skill() {
+    let f = Fixture::new();
+    f.profile("single", "'claude'", "skills=['old']");
+    f.profile(
+        "trio",
+        "'claude','codex','antigravity'",
+        "skills=['helper']",
+    );
+    f.file("seiri/library/skills/old/SKILL.md", "old skill");
+    let draft = prepare_with_vault(
+        &f.store(),
+        &f.root.join("seiri"),
+        &f.root.join("claude"),
+        "single",
+        SkillMode::Copy,
+        f.vault.clone(),
+    );
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    draft
+        .plan
+        .unwrap()
+        .apply(
+            &f.store(),
+            &f.root.join("seiri"),
+            &f.root.join("claude"),
+            true,
+        )
+        .unwrap();
+    fs::remove_file(f.root.join("claude/skills/old/SKILL.md")).unwrap();
+    let draft = f.prepare("trio");
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    assert!(draft.plan.is_some());
+}

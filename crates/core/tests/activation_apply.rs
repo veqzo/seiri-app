@@ -588,3 +588,74 @@ fn claude_invalid_skill_targets_still_block() {
         );
     }
 }
+
+#[test]
+fn deleted_managed_skill_undo_restores_previous_state() {
+    let f = Fixture::new();
+    f.profile("empty", "");
+    f.profile("a", "skills=['alpha']");
+    f.file("seiri/library/skills/alpha/SKILL.md", "alpha");
+    f.apply("empty");
+    let state = f.bytes("seiri/activation-state.json");
+    let id = f.apply("a");
+    fs::remove_file(f.0.join("claude/skills/alpha/SKILL.md")).unwrap();
+    f.undo(&id).unwrap();
+    assert_eq!(f.bytes("seiri/activation-state.json"), state);
+    assert_eq!(
+        fs::read_dir(f.0.join("claude/skills/alpha"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn deleted_managed_skill_can_be_dropped_when_switching_profiles() {
+    let f = Fixture::new();
+    f.profile("a", "skills=['alpha']");
+    f.profile("b", "skills=['beta']");
+    f.file("seiri/library/skills/alpha/SKILL.md", "alpha");
+    f.file("seiri/library/skills/beta/SKILL.md", "beta");
+    f.apply("a");
+    fs::remove_file(f.0.join("claude/skills/alpha/SKILL.md")).unwrap();
+    let draft = f.draft("b");
+    assert!(draft.view.blockers.is_empty(), "{:?}", draft.view.blockers);
+    draft
+        .plan
+        .unwrap()
+        .apply(
+            &ProfileStore::new(f.0.join("seiri")),
+            &f.0.join("seiri"),
+            &f.0.join("claude"),
+            true,
+        )
+        .unwrap();
+    assert!(!f.0.join("claude/skills/alpha/SKILL.md").exists());
+    assert_eq!(f.bytes("claude/skills/beta/SKILL.md"), b"beta");
+    let state = String::from_utf8(f.bytes("seiri/activation-state.json")).unwrap();
+    assert!(!state.contains("alpha"));
+}
+
+#[test]
+fn managed_skill_real_drift_and_deleted_kept_skill_block() {
+    const MESSAGE: &str = "A file that Seiri manages was changed or removed outside Seiri, and Seiri does not overwrite it. Restore the file, or choose a profile without it, then refresh the preview.";
+    let f = Fixture::new();
+    f.profile("a", "skills=['alpha']");
+    f.profile("empty", "");
+    f.file("seiri/library/skills/alpha/SKILL.md", "alpha");
+    let id = f.apply("a");
+    let state = f.bytes("seiri/activation-state.json");
+    f.file("claude/skills/alpha/SKILL.md", "external");
+    assert_eq!(f.undo(&id), Err(ActivationError::Conflict));
+    let draft = f.draft("empty");
+    assert!(draft.plan.is_none());
+    assert_eq!(draft.view.blockers, [MESSAGE]);
+    assert_eq!(f.bytes("claude/skills/alpha/SKILL.md"), b"external");
+    assert_eq!(f.bytes("seiri/activation-state.json"), state);
+    fs::remove_file(f.0.join("claude/skills/alpha/SKILL.md")).unwrap();
+    let draft = f.draft("a");
+    assert!(draft.plan.is_none());
+    assert_eq!(draft.view.blockers, [MESSAGE]);
+    assert!(!f.0.join("claude/skills/alpha/SKILL.md").exists());
+    assert_eq!(f.bytes("seiri/activation-state.json"), state);
+}

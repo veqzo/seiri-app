@@ -72,6 +72,13 @@ pub enum TargetFile {
     },
 }
 impl TargetFile {
+    pub(crate) fn is_claude_file(&self) -> bool {
+        matches!(
+            self,
+            Self::Instructions | Self::Agent { .. } | Self::Command { .. } | Self::Skill { .. }
+        )
+    }
+
     pub(crate) fn path(&self) -> Result<PathBuf, TransactionError> {
         let named = |folder: &str, name: &str| {
             validate_name(name).map_err(|_| TransactionError::Invalid)?;
@@ -491,6 +498,14 @@ impl FileTransactions {
                 expected: change.replacement.take(),
                 replacement: change.expected.take(),
             };
+            if self.is_global_claude_file(&change.target) {
+                use zeroize::Zeroize;
+                let mut live = Zeroizing::new(self.read(&change.target)?);
+                if *live != change.expected && *live == change.replacement {
+                    change.expected.zeroize();
+                    change.expected = live.take();
+                }
+            }
             if change.target == TargetFile::McpConfig {
                 self.merge_undo(&mut change)?;
             }
@@ -761,6 +776,10 @@ impl FileTransactions {
         }
         Ok(())
     }
+    pub(crate) fn is_global_claude_file(&self, target: &TargetFile) -> bool {
+        self.project.is_none() && target.is_claude_file()
+    }
+
     pub(crate) fn read(&self, target: &TargetFile) -> Result<Option<Vec<u8>>, TransactionError> {
         self.admit_target(target)?;
         if *target == TargetFile::AntigravityMcpConfig {

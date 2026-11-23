@@ -665,6 +665,7 @@ fn linked(store: &FileTransactions) -> Option<String> {
         .map(|bytes| String::from_utf8(bytes).unwrap())
 }
 
+#[cfg(unix)]
 fn link_path(f: &Fixture) -> PathBuf {
     f.0.join("claude/skills/demo")
 }
@@ -723,11 +724,27 @@ fn alternate_root_spelling(path: &Path) -> PathBuf {
     }
 }
 
+/// `Path::join` resolves `..` on a Windows verbatim path, so build the spelling as text
+/// from the non-verbatim form to keep the `..` component.
+fn with_parent_component(path: &Path, name: &str) -> PathBuf {
+    let text = path.display().to_string();
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let sep = std::path::MAIN_SEPARATOR;
+    let spelled = PathBuf::from(format!("{plain}{sep}{name}{sep}..{sep}{name}"));
+    assert!(spelled
+        .components()
+        .any(|part| part == std::path::Component::ParentDir));
+    spelled
+}
+
 #[test]
 fn links_root_with_parent_component_is_refused() {
     let f = Fixture::new();
     assert!(matches!(
-        FileTransactions::open(&f.0.join("seiri/../seiri"), &f.0.join("claude/../claude")),
+        FileTransactions::open(
+            &with_parent_component(&f.0, "seiri"),
+            &with_parent_component(&f.0, "claude")
+        ),
         Err(TransactionError::Unavailable)
     ));
 }

@@ -4,7 +4,7 @@
 - The Windows startup runner measures ten new processes with fresh WebView2 profiles.
 - Measurement instrumentation is enabled only in a separate release artifact.
 - The JSON report records the first sample, all other samples, median and artifact hashes.
-- `npm run bench:token` measures the startup-context tokens of fixture profiles (Claude Code only).
+- `npm run bench:token` measures the startup-context tokens of fixture profiles (Claude Code only). For Codex and Antigravity the owner runs [token-owner-run.md](token-owner-run.md).
 - Other client benchmarks remain governed by their specifications.
 
 ## Startup measurement

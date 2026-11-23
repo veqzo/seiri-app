@@ -24,7 +24,8 @@
     "test:gates": "node scripts/test-gates.mjs",
     "bench:startup:build": "node scripts/build-startup-bench.mjs",
     "bench:startup": "node scripts/run-startup-bench.mjs",
-    "bench:token": "node scripts/run-token-bench.mjs"
+    "bench:token": "node scripts/run-token-bench.mjs",
+    "bench:token:owner": "node scripts/token-owner-setup.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",

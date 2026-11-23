@@ -1,0 +1,146 @@
+{
+  "agent": "codex",
+  "cliVersion": "codex-cli 0.171.0",
+  "model": null,
+  "modelNote": "not shown in the exec --json output; read it from the Codex UI if needed",
+  "os": "macOS (Darwin 27.2.0)",
+  "date": "2026-11-23",
+  "prompt": "Reply with the single word OK.",
+  "usageEvent": "turn.completed",
+  "usageFields": [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens"
+  ],
+  "runs": {
+    "hand": {
+      "input_tokens": [
+        16199,
+        16199,
+        16666
+      ],
+      "cached_input_tokens": [
+        13952,
+        13952,
+        13952
+      ]
+    },
+    "handRerun": {
+      "input_tokens": [
+        16199,
+        16199,
+        16199
+      ],
+      "cached_input_tokens": [
+        13952,
+        13952,
+        13952
+      ]
+    },
+    "seiri": {
+      "input_tokens": [
+        16666,
+        16666,
+        16666
+      ],
+      "cached_input_tokens": [
+        13952,
+        13952,
+        13952
+      ]
+    },
+    "all-on": {
+      "input_tokens": [
+        16744,
+        16744,
+        16744
+      ],
+      "cached_input_tokens": [
+        13952,
+        13952,
+        13952
+      ]
+    }
+  },
+  "pass": {
+    "seiriMinusHandIsZero": true,
+    "seiriMinusHand": 0,
+    "seiriLessThanAllOn": true,
+    "basis": "alternatingRun"
+  },
+  "noteNoise": "The base count drifts between series (16199, 16666, 17185). Placed files for hand and seiri are byte-identical. The pass result uses the alternating run, where all variants ran in one series.",
+  "investigation": {
+    "placedFilesIdentical": true,
+    "interleavedRuns": [
+      [
+        "seiri",
+        16199
+      ],
+      [
+        "seiri",
+        17185
+      ],
+      [
+        "hand",
+        17185
+      ],
+      [
+        "hand",
+        16199
+      ],
+      [
+        "seiri",
+        17185
+      ],
+      [
+        "seiri",
+        17185
+      ],
+      [
+        "hand",
+        17185
+      ],
+      [
+        "hand",
+        17185
+      ]
+    ],
+    "observedValues": [
+      16199,
+      16666,
+      17185
+    ]
+  },
+  "alternatingRun": {
+    "order": "hand, seiri, all-on per round, 3 rounds",
+    "hand": [
+      17185,
+      17185,
+      17185
+    ],
+    "seiri": [
+      17185,
+      17185,
+      17185
+    ],
+    "all-on": [
+      17263,
+      17263,
+      17263
+    ],
+    "handOnly10Runs": [
+      17185,
+      17185,
+      17185,
+      17185,
+      17185,
+      17185,
+      17185,
+      17185,
+      17185,
+      17185
+    ]
+  }
+}

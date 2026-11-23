@@ -1,0 +1,24 @@
+{
+  "agent": "antigravity",
+  "cliVersion": "agy 1.5.13",
+  "model": null,
+  "modelNote": "default model not shown in print output; not set with --model",
+  "os": "macOS (Darwin 27.2.0)",
+  "date": "2026-11-23",
+  "prompt": "Reply with the single word OK.",
+  "mode": "agy -p <prompt> --output-format json (print mode, not interactive)",
+  "usageField": "usage.input_tokens",
+  "order": "hand, seiri, all-on per round, 3 rounds",
+  "runs": {
+    "hand":   { "input_tokens": [9645, 9649, 9654] },
+    "seiri":  { "input_tokens": [9646, 9638, 9648] },
+    "all-on": { "input_tokens": [9762, 9756, 9753] }
+  },
+  "cache_read_tokens": 0,
+  "pass": {
+    "seiriMinusHandIsZero": "within noise",
+    "seiriMinusHandPerRound": [1, -11, -6],
+    "seiriLessThanAllOn": true
+  },
+  "noteNoise": "Input varies by up to 9 tokens between runs of the same variant (hand 9645-9654, seiri 9638-9648). The seiri-hand difference lies inside this range. all-on is about 110 tokens higher."
+}

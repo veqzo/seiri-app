@@ -109,4 +109,4 @@ Specs, roadmap and decisions: [veqzo/seiri](https://github.com/veqzo/seiri). Sec
 
 ## Open questions
 
-- Startup timing and native runtime verification on macOS and Linux remain P0 work.
+- Startup timing and native runtime verification on macOS and Linux remain P0 work
